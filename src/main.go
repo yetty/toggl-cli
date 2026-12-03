@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -41,7 +40,6 @@ type Config struct {
 	} `yaml:"git"`
 	Repositories []string                 `yaml:"repositories"`
 	Projects     map[string]ProjectConfig `yaml:"projects"`
-	Forgejo      ForgejoConfig            `yaml:"forgejo"`
 	Calendar     CalendarConfig           `yaml:"calendar"`
 }
 
@@ -51,16 +49,6 @@ type CalendarConfig struct {
 	EventNames        []string `yaml:"event_names"`
 	MonthlyHourBudget float64  `yaml:"monthly_hour_budget"`
 	ProjectIDs        []int    `yaml:"project_ids"`
-}
-
-type ForgejoConfig struct {
-	URL          string   `yaml:"url"`
-	APIKey       string   `yaml:"api_key"`
-	Repositories []string `yaml:"repositories"`
-}
-
-func (c ForgejoConfig) Enabled() bool {
-	return c.URL != "" && c.APIKey != ""
 }
 
 func (c CalendarConfig) Enabled() bool {
@@ -212,9 +200,6 @@ func loadConfig() error {
 	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
 		cfg.OpenAI.APIKey = key
 	}
-	if key := os.Getenv("FORGEJO_API_KEY"); key != "" {
-		cfg.Forgejo.APIKey = key
-	}
 	return nil
 }
 
@@ -329,459 +314,6 @@ func expandRepoPath(path string) string {
 		return home
 	}
 	return filepath.Join(home, strings.TrimPrefix(path, "~/"))
-}
-
-func stripHostPort(host string) string {
-	if i := strings.LastIndex(host, ":"); i >= 0 {
-		return host[:i]
-	}
-	return host
-}
-
-func parseForgejoRemote(raw, forgejoHost string) (string, string, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", "", false
-	}
-
-	var remoteHost, path string
-	switch {
-	case strings.Contains(raw, "://"):
-		parsed, err := url.Parse(raw)
-		if err != nil {
-			return "", "", false
-		}
-		remoteHost = parsed.Hostname()
-		path = strings.TrimPrefix(parsed.Path, "/")
-	case strings.Contains(raw, ":"):
-		i := strings.Index(raw, ":")
-		left := raw[:i]
-		path = raw[i+1:]
-		if j := strings.LastIndex(left, "@"); j >= 0 {
-			left = left[j+1:]
-		}
-		remoteHost = left
-	default:
-		return "", "", false
-	}
-
-	if !strings.EqualFold(stripHostPort(remoteHost), stripHostPort(forgejoHost)) {
-		return "", "", false
-	}
-
-	path = strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
-	parts := strings.Split(path, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", false
-	}
-	return parts[0], parts[1], true
-}
-
-func splitOwnerRepo(value string) (string, string, bool) {
-	parts := strings.Split(strings.TrimSpace(value), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", false
-	}
-	return parts[0], parts[1], true
-}
-
-type ForgejoRepo struct {
-	Owner       string
-	Name        string
-	ProjectName string
-	ProjectID   int
-}
-
-func (r ForgejoRepo) FullName() string {
-	return r.Owner + "/" + r.Name
-}
-
-var gitRemoteURL = func(repo string) (string, error) {
-	out, err := exec.Command("git", "-C", repo, "remote", "get-url", "origin").Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-func forgejoHost() string {
-	if cfg.Forgejo.URL == "" {
-		return ""
-	}
-	parsed, err := url.Parse(cfg.Forgejo.URL)
-	if err != nil || parsed.Hostname() == "" {
-		return ""
-	}
-	return strings.ToLower(parsed.Hostname())
-}
-
-func resolveForgejoRepositories() []ForgejoRepo {
-	host := forgejoHost()
-	if host == "" {
-		return nil
-	}
-
-	order := []string{}
-	byName := map[string]ForgejoRepo{}
-	add := func(owner, name, projectName string, projectID int) {
-		key := strings.ToLower(owner + "/" + name)
-		if existing, ok := byName[key]; ok {
-			if existing.ProjectID == 0 && projectID != 0 {
-				existing.ProjectName = projectName
-				existing.ProjectID = projectID
-				byName[key] = existing
-			}
-			return
-		}
-		byName[key] = ForgejoRepo{Owner: owner, Name: name, ProjectName: projectName, ProjectID: projectID}
-		order = append(order, key)
-	}
-
-	for _, full := range cfg.Forgejo.Repositories {
-		owner, name, ok := splitOwnerRepo(full)
-		if !ok {
-			fmt.Fprintf(os.Stderr, "Warning: skipping malformed forgejo repository %q (expected owner/repo)\n", full)
-			continue
-		}
-		add(owner, name, "", 0)
-	}
-
-	for _, path := range cfg.Repositories {
-		owner, name, ok := forgejoRepoFromLocalPath(expandRepoPath(path), host)
-		if !ok {
-			continue
-		}
-		add(owner, name, "", 0)
-	}
-
-	projectNames := make([]string, 0, len(cfg.Projects))
-	for name := range cfg.Projects {
-		projectNames = append(projectNames, name)
-	}
-	sort.Strings(projectNames)
-	for _, projectName := range projectNames {
-		project := cfg.Projects[projectName]
-		for _, path := range project.Repositories {
-			owner, name, ok := forgejoRepoFromLocalPath(expandRepoPath(path), host)
-			if !ok {
-				continue
-			}
-			add(owner, name, projectName, project.ProjectID)
-		}
-	}
-
-	result := make([]ForgejoRepo, 0, len(order))
-	for _, key := range order {
-		result = append(result, byName[key])
-	}
-	return result
-}
-
-func forgejoRepoFromLocalPath(path, host string) (string, string, bool) {
-	remote, err := gitRemoteURL(path)
-	if err != nil {
-		return "", "", false
-	}
-	return parseForgejoRemote(remote, host)
-}
-
-const forgejoPageSize = 50
-
-const forgejoMaxPages = 10
-
-type forgejoCommitUser struct {
-	Name  string    `json:"name"`
-	Email string    `json:"email"`
-	Date  time.Time `json:"date"`
-}
-
-type forgejoCommit struct {
-	SHA    string `json:"sha"`
-	Commit struct {
-		Message   string            `json:"message"`
-		Author    forgejoCommitUser `json:"author"`
-		Committer forgejoCommitUser `json:"committer"`
-	} `json:"commit"`
-	Author *struct {
-		Login string `json:"login"`
-	} `json:"author"`
-}
-
-func forgejoAPIBase() string {
-	return strings.TrimRight(cfg.Forgejo.URL, "/") + "/api/v1/"
-}
-
-func forgejoRequest(path string) ([]byte, error) {
-	req, err := http.NewRequest("GET", forgejoAPIBase()+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "token "+cfg.Forgejo.APIKey)
-	req.Header.Set("Accept", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		detail, _ := io.ReadAll(resp.Body)
-		logf("forgejo GET %s -> %s %s", path, resp.Status, strings.TrimSpace(string(detail)))
-		return nil, fmt.Errorf("Forgejo API error: %s", resp.Status)
-	}
-	return io.ReadAll(resp.Body)
-}
-
-func forgejoAuthorTokens() []string {
-	tokens := []string{}
-	for _, token := range strings.Split(cfg.Git.User, `\|`) {
-		token = strings.ToLower(strings.TrimSpace(token))
-		if token != "" {
-			tokens = append(tokens, token)
-		}
-	}
-	return tokens
-}
-
-func matchesForgejoAuthor(name, email, login string) bool {
-	name = strings.ToLower(name)
-	email = strings.ToLower(email)
-	login = strings.ToLower(login)
-	for _, token := range forgejoAuthorTokens() {
-		if login != "" && login == token {
-			return true
-		}
-		if name != "" && strings.Contains(name, token) {
-			return true
-		}
-		if email != "" && strings.Contains(email, token) {
-			return true
-		}
-	}
-	return false
-}
-
-func firstLine(value string) string {
-	if i := strings.IndexByte(value, '\n'); i >= 0 {
-		return strings.TrimSpace(value[:i])
-	}
-	return strings.TrimSpace(value)
-}
-
-func fetchForgejoCommits(entry TogglTimeEntry, repo ForgejoRepo) ([]ProjectCommit, error) {
-	var commits []ProjectCommit
-	for page := 1; page <= forgejoMaxPages; page++ {
-		path := fmt.Sprintf("repos/%s/%s/commits?limit=%d&page=%d&stat=false&verification=false&files=false",
-			url.PathEscape(repo.Owner), url.PathEscape(repo.Name), forgejoPageSize, page)
-		data, err := forgejoRequest(path)
-		if err != nil {
-			return nil, err
-		}
-		var items []forgejoCommit
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, err
-		}
-		if len(items) == 0 {
-			break
-		}
-		oldest := items[len(items)-1].Commit.Committer.Date
-		for _, item := range items {
-			committedAt := item.Commit.Committer.Date
-			if committedAt.Before(entry.Start) || committedAt.After(entry.Stop) {
-				continue
-			}
-			login := ""
-			if item.Author != nil {
-				login = item.Author.Login
-			}
-			if !matchesForgejoAuthor(item.Commit.Author.Name, item.Commit.Author.Email, login) {
-				continue
-			}
-			commits = append(commits, ProjectCommit{
-				ProjectName: repo.ProjectName,
-				ProjectID:   repo.ProjectID,
-				RepoName:    repo.Name,
-				Subject:     firstLine(item.Commit.Message),
-				Time:        committedAt,
-			})
-		}
-		if len(items) < forgejoPageSize || oldest.Before(entry.Start) {
-			break
-		}
-		if page == forgejoMaxPages {
-			fmt.Fprintf(os.Stderr, "Warning: Forgejo commits for %s truncated at %d pages\n", repo.FullName(), forgejoMaxPages)
-		}
-	}
-	return commits, nil
-}
-
-type forgejoIssue struct {
-	Number      int       `json:"number"`
-	Title       string    `json:"title"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	PullRequest *struct{} `json:"pull_request"`
-	Repository  struct {
-		FullName string `json:"full_name"`
-	} `json:"repository"`
-}
-
-func fetchForgejoIssues(entry TogglTimeEntry, repos []ForgejoRepo) ([]forgejoIssue, error) {
-	if len(repos) == 0 {
-		return nil, nil
-	}
-
-	allowed := map[string]bool{}
-	for _, repo := range repos {
-		allowed[strings.ToLower(repo.FullName())] = true
-	}
-
-	// Forgejo ANDs the relationship filters, so requesting several at once
-	// matches only items that satisfy all of them. Query each relationship
-	// separately and merge the results.
-	relationships := []string{"created", "assigned", "review_requested", "reviewed"}
-
-	seen := map[string]bool{}
-	var result []forgejoIssue
-	for _, relationship := range relationships {
-		items, err := searchForgejoIssues(entry, relationship)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			if !allowed[strings.ToLower(item.Repository.FullName)] {
-				continue
-			}
-			key := strings.ToLower(item.Repository.FullName) + "#" + strconv.Itoa(item.Number)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			result = append(result, item)
-		}
-	}
-	return result, nil
-}
-
-func searchForgejoIssues(entry TogglTimeEntry, relationship string) ([]forgejoIssue, error) {
-	var result []forgejoIssue
-	for page := 1; page <= forgejoMaxPages; page++ {
-		params := url.Values{}
-		params.Set("state", "all")
-		params.Set("since", entry.Start.Format(time.RFC3339))
-		params.Set("before", entry.Stop.Format(time.RFC3339))
-		params.Set(relationship, "true")
-		params.Set("limit", strconv.Itoa(forgejoPageSize))
-		params.Set("page", strconv.Itoa(page))
-
-		data, err := forgejoRequest("repos/issues/search?" + params.Encode())
-		if err != nil {
-			return nil, err
-		}
-		var items []forgejoIssue
-		if err := json.Unmarshal(data, &items); err != nil {
-			return nil, err
-		}
-		if len(items) == 0 {
-			break
-		}
-		result = append(result, items...)
-		if len(items) < forgejoPageSize {
-			break
-		}
-		if page == forgejoMaxPages {
-			fmt.Fprintf(os.Stderr, "Warning: Forgejo issue search truncated at %d pages\n", forgejoMaxPages)
-		}
-	}
-	return result, nil
-}
-
-type ForgejoActivity struct {
-	SplitCommits   []ProjectCommit
-	PromptSections []string
-}
-
-func collectForgejoActivity(entry TogglTimeEntry) ForgejoActivity {
-	if !cfg.Forgejo.Enabled() {
-		return ForgejoActivity{}
-	}
-	return collectForgejoActivityForRepos(entry, resolveForgejoRepositories())
-}
-
-// collectForgejoActivityForRepos collects activity for an already-resolved
-// repository set, so callers that process many entries resolve repositories
-// (and their git remotes) only once.
-func collectForgejoActivityForRepos(entry TogglTimeEntry, repos []ForgejoRepo) ForgejoActivity {
-	if len(repos) == 0 {
-		return ForgejoActivity{}
-	}
-	logf("forgejo: resolved %d repositories", len(repos))
-
-	byName := map[string]ForgejoRepo{}
-	for _, repo := range repos {
-		byName[strings.ToLower(repo.FullName())] = repo
-	}
-
-	var activity ForgejoActivity
-	var commitLines []string
-	var commitFailures []string
-	for _, repo := range repos {
-		commits, err := fetchForgejoCommits(entry, repo)
-		if err != nil {
-			commitFailures = append(commitFailures, fmt.Sprintf("%s (%v)", repo.FullName(), err))
-			continue
-		}
-		for _, commit := range commits {
-			commitLines = append(commitLines, fmt.Sprintf("Forgejo repository: %s\n%s", repo.FullName(), commit.Subject))
-			if commit.ProjectID != 0 {
-				activity.SplitCommits = append(activity.SplitCommits, commit)
-			}
-		}
-	}
-	if len(commitFailures) > 0 {
-		fmt.Fprintf(os.Stderr, "Warning: skipping Forgejo commits for %s\n", strings.Join(commitFailures, ", "))
-		logf("forgejo: commit fetch failures: %s", strings.Join(commitFailures, ", "))
-	}
-	if len(commitLines) > 0 {
-		activity.PromptSections = append(activity.PromptSections, "Forgejo commits:\n"+strings.Join(commitLines, "\n\n"))
-	}
-	logf("forgejo: collected %d commit lines, %d split commits", len(commitLines), len(activity.SplitCommits))
-
-	issues, err := fetchForgejoIssues(entry, repos)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: skipping Forgejo issues and pull requests (%v)\n", err)
-		logf("forgejo: issue search failed: %v", err)
-		return activity
-	}
-	logf("forgejo: collected %d issues and pull requests", len(issues))
-
-	var issueLines, pullLines []string
-	for _, item := range issues {
-		label := fmt.Sprintf("Issue #%d", item.Number)
-		if item.PullRequest != nil {
-			label = fmt.Sprintf("PR #%d", item.Number)
-		}
-		line := fmt.Sprintf("[%s] %s", label, item.Title)
-		if item.PullRequest != nil {
-			pullLines = append(pullLines, line)
-		} else {
-			issueLines = append(issueLines, line)
-		}
-		if repo, ok := byName[strings.ToLower(item.Repository.FullName)]; ok && repo.ProjectID != 0 {
-			activity.SplitCommits = append(activity.SplitCommits, ProjectCommit{
-				ProjectName: repo.ProjectName,
-				ProjectID:   repo.ProjectID,
-				RepoName:    repo.Name,
-				Subject:     line,
-				Time:        item.UpdatedAt,
-			})
-		}
-	}
-	if len(pullLines) > 0 {
-		activity.PromptSections = append(activity.PromptSections, "Forgejo pull requests:\n"+strings.Join(pullLines, "\n"))
-	}
-	if len(issueLines) > 0 {
-		activity.PromptSections = append(activity.PromptSections, "Forgejo issues:\n"+strings.Join(issueLines, "\n"))
-	}
-	return activity
 }
 
 func currentMonthBounds(now time.Time) (time.Time, time.Time) {
@@ -1231,7 +763,7 @@ func dedupeCommits(commits []ProjectCommit) []ProjectCommit {
 	var result []ProjectCommit
 	for _, commit := range commits {
 		// Key intentionally omits RepoName: identical (project, time, subject)
-		// entries from local git and Forgejo describe the same commit.
+		// entries from different clones describe the same commit.
 		key := fmt.Sprintf("%d\x00%s\x00%s", commit.ProjectID, commit.Time.UTC().Format(time.RFC3339), commit.Subject)
 		if seen[key] {
 			continue
@@ -1331,15 +863,10 @@ func readWorklog() string {
 }
 
 func buildPromptText(commits []string, worklog string) string {
-	return buildPromptTextWithSections(commits, nil, worklog)
-}
-
-func buildPromptTextWithSections(commits []string, extraSections []string, worklog string) string {
 	var sections []string
 	if len(commits) > 0 {
 		sections = append(sections, fmt.Sprintf("Git commits:\n%s", strings.Join(commits, "\n\n")))
 	}
-	sections = append(sections, extraSections...)
 	if strings.TrimSpace(worklog) != "" {
 		sections = append(sections, fmt.Sprintf("Work log:\n%s", strings.TrimSpace(worklog)))
 	}
@@ -1513,11 +1040,6 @@ func fillEmptyDescriptionsCmd() *cobra.Command {
 			updated := 0
 			skipped := 0
 
-			var forgejoRepos []ForgejoRepo
-			if cfg.Forgejo.Enabled() {
-				forgejoRepos = resolveForgejoRepositories()
-			}
-
 			for _, entry := range entries {
 				if strings.TrimSpace(entry.Description) != "" {
 					continue
@@ -1529,8 +1051,7 @@ func fillEmptyDescriptionsCmd() *cobra.Command {
 				}
 
 				commits := collectCommits(entry)
-				activity := collectForgejoActivityForRepos(entry, forgejoRepos)
-				promptText := buildPromptTextWithSections(commits, activity.PromptSections, "")
+				promptText := buildPromptText(commits, "")
 				description := getDescriptionFromReader(promptText, reader)
 				if description == "" {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
@@ -1692,16 +1213,15 @@ func stopCmd() *cobra.Command {
 				calendarStatus, calendarErr = loadWorkloadStatus()
 			}
 
-			activity := collectForgejoActivity(entry)
 			var projectCommits []ProjectCommit
 			if len(cfg.Projects) > 0 {
 				projectCommits = collectProjectCommits(entry)
 			}
 			worklog := readWorklog()
-			logf("stop: local project commits=%d forgejo split commits=%d worklog=%d bytes", len(projectCommits), len(activity.SplitCommits), len(worklog))
+			logf("stop: local project commits=%d worklog=%d bytes", len(projectCommits), len(worklog))
 
 			if len(cfg.Projects) > 0 {
-				combined := dedupeCommits(append(append([]ProjectCommit(nil), projectCommits...), activity.SplitCommits...))
+				combined := dedupeCommits(projectCommits)
 				mappedCommits := filterMappedCommits(combined)
 				splits := calculateProjectSplits(entry, mappedCommits)
 				logf("stop: combined=%d mapped=%d splits=%d", len(combined), len(mappedCommits), len(splits))
@@ -1730,7 +1250,7 @@ func stopCmd() *cobra.Command {
 			}
 
 			commits := collectCommits(entry)
-			promptText := buildPromptTextWithSections(commits, activity.PromptSections, worklog)
+			promptText := buildPromptText(commits, worklog)
 			description := getDescription(promptText)
 			if description == "" {
 				os.Remove(worklogPath())
@@ -1796,11 +1316,6 @@ func repairSummariesCmd() *cobra.Command {
 			}
 
 			repaired := 0
-			var forgejoRepos []ForgejoRepo
-			if cfg.Forgejo.Enabled() {
-				forgejoRepos = resolveForgejoRepositories()
-			}
-
 			for _, entry := range entries {
 				if !isBadSummary(entry.Description) {
 					continue
@@ -1808,8 +1323,7 @@ func repairSummariesCmd() *cobra.Command {
 
 				fmt.Printf("Repairing entry %d (%s - %s)\n", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339))
 				commits := collectCommits(entry)
-				activity := collectForgejoActivityForRepos(entry, forgejoRepos)
-				promptText := buildPromptTextWithSections(commits, activity.PromptSections, "")
+				promptText := buildPromptText(commits, "")
 				description := getDescription(promptText)
 				if description == "" {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
@@ -1874,7 +1388,7 @@ func main() {
 		fmt.Println("Error loading config:", err)
 		os.Exit(1)
 	}
-	logf("config loaded from %s (forgejo enabled=%t, calendar enabled=%t, projects=%d)", cfgPath, cfg.Forgejo.Enabled(), cfg.Calendar.Enabled(), len(cfg.Projects))
+	logf("config loaded from %s (calendar enabled=%t, projects=%d)", cfgPath, cfg.Calendar.Enabled(), len(cfg.Projects))
 
 	if err := rootCmd().Execute(); err != nil {
 		logf("command failed: %v", err)
