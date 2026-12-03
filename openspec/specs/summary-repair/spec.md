@@ -18,7 +18,7 @@ The repair workflow SHALL list Toggl time entries between the provided start and
 - **THEN** the CLI sends a `GET` request to `me/time_entries` with `start_date` and `end_date` query parameters containing the provided values
 
 ### Requirement: Identify known bad placeholder summaries
-The repair workflow SHALL consider entries repairable only when their descriptions match known bad OpenAI placeholder responses.
+The repair workflow SHALL consider entries repairable only when their descriptions match known bad AI placeholder responses.
 
 #### Scenario: Entry has primary known bad summary
 - **WHEN** a listed entry description is `Sure! Please provide the details of your commits so I can generate a concise summary for you.`
@@ -36,11 +36,11 @@ The repair workflow SHALL consider entries repairable only when their descriptio
 For each repairable entry, the CLI SHALL collect legacy repository commits in that entry's time window and save a new non-empty description when one is available.
 
 #### Scenario: Repair summary is generated
-- **WHEN** a repairable entry has collected commits and OpenAI returns a non-empty summary
+- **WHEN** a repairable entry has collected commits and Claude returns a non-empty summary
 - **THEN** the CLI updates that entry description with the generated summary
 
 #### Scenario: Manual repair summary is provided
-- **WHEN** a repairable entry has no prompt text or OpenAI summarization fails and the user provides manual text
+- **WHEN** a repairable entry has no prompt text or Claude summarization fails and the user provides manual text
 - **THEN** the CLI updates that entry description with the manual text
 
 #### Scenario: Repair description is skipped

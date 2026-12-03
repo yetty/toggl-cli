@@ -24,11 +24,11 @@ Single-file Go CLI (`src/main.go`, ~340 LOC) built with Cobra. All commands, typ
 
 **Commands:** `start`, `stop`, `log`, `whoami`, `projects` — each defined as a function returning `*cobra.Command`, wired together in `main()`.
 
-**Core workflow:** `start` creates a Toggl time entry → user works and optionally runs `log` to append notes to `/tmp/toggl-worklog.txt` → `stop` halts the timer, gathers git commits from configured repositories within the session timeframe, sends commits + work logs to OpenAI for summarization, and writes the summary back as the time entry description.
+**Core workflow:** `start` creates a Toggl time entry → user works and optionally runs `log` to append notes to `/tmp/toggl-worklog.txt` → `stop` halts the timer, gathers git commits from configured repositories within the session timeframe, sends commits + work logs to the `claude` CLI (non-interactive `--print` mode) for summarization, and writes the summary back as the time entry description.
 
 **External integrations:**
 - Toggl Track API v9 (Basic Auth via `togglRequest()`)
-- OpenAI Chat Completions API (`openAISummarize()`)
+- Claude Code CLI run headless via `claude --print` (`claudeSummarize()`, `runClaude`)
 - Local git repos (shell out to `git log`)
 
-**Configuration:** `~/.toggl.yaml` with Toggl credentials, OpenAI key/model, git author name, and repository paths.
+**Configuration:** `~/.toggl.yaml` with Toggl credentials, optional `claude` command/model, git author name, and repository paths.

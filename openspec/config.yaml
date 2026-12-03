@@ -12,7 +12,7 @@ context: |
     - Treat existing specs as the source of truth for current requirements.
     - Keep examples free of real tokens, personal data, and machine-specific paths.
     - Be explicit about behavior that affects external systems, especially Toggl entries,
-      OpenAI-generated descriptions, local git inspection, and temporary worklog recovery.
+      Claude-generated descriptions, local git inspection, and temporary worklog recovery.
     - Preserve backward compatibility unless a proposal explicitly justifies breaking it.
 
 rules:

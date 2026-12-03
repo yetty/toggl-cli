@@ -23,7 +23,7 @@ The CLI SHALL provide a read-only `track` command that reports current calendar 
 - **WHEN** the user runs `toggl track`
 - **THEN** the CLI does not create, stop, split, or update any Toggl time entry
 - **THEN** the CLI does not read or remove the temporary worklog file
-- **THEN** the CLI does not request an OpenAI summary or inspect local git repositories
+- **THEN** the CLI does not request a Claude summary or inspect local git repositories
 
 #### Scenario: Calendar tracking is not configured for track
 - **WHEN** the user runs `toggl track` without calendar workload tracking configuration
