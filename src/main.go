@@ -254,9 +254,15 @@ func togglRequestChecked(method, path string, body io.Reader) ([]byte, error) {
 var runClaude = func(command string, args []string, stdin string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), claudeTimeout)
 	defer cancel()
+	// Run in a fresh private (0700) directory, outside any project, so no
+	// CLAUDE.md or project settings leak in and nobody else can plant them.
+	dir, err := os.MkdirTemp("", "toggl-claude-")
+	if err != nil {
+		return "", fmt.Errorf("claude CLI: create work dir: %w", err)
+	}
+	defer os.RemoveAll(dir)
 	cmd := exec.CommandContext(ctx, command, args...)
-	// Run outside any project so no CLAUDE.md or project settings leak in.
-	cmd.Dir = os.TempDir()
+	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

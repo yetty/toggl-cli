@@ -135,6 +135,20 @@ func TestClaudeSummarizeFailsOnErrorOrEmptyOutput(t *testing.T) {
 	}
 }
 
+func TestRunClaudeUsesPrivateWorkDir(t *testing.T) {
+	out, err := realRunClaude("sh", []string{"-c", "pwd; stat -c %a ."}, "")
+	if err != nil {
+		t.Fatalf("runClaude: %v", err)
+	}
+	lines := strings.Fields(out)
+	if len(lines) != 2 || lines[1] != "700" || !strings.Contains(lines[0], "toggl-claude-") {
+		t.Fatalf("work dir = %q, want private toggl-claude-* dir with mode 700", out)
+	}
+	if _, err := os.Stat(lines[0]); !os.IsNotExist(err) {
+		t.Fatalf("work dir %s not removed after run", lines[0])
+	}
+}
+
 func TestRunClaudeReportsStderrOnFailure(t *testing.T) {
 	_, err := realRunClaude("sh", []string{"-c", "echo nope >&2; exit 3"}, "")
 	if err == nil || !strings.Contains(err.Error(), "nope") {
