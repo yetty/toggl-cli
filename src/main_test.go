@@ -3,40 +3,65 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestOpenAISummarizeSendsExplicitSummaryInstructions(t *testing.T) {
-	oldCfg, oldOpenAIBaseURL := cfg, openAIBaseURL
-	defer func() {
-		cfg, openAIBaseURL = oldCfg, oldOpenAIBaseURL
-	}()
+var realRunClaude = runClaude
 
-	cfg.OpenAI.Model = "test-model"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"messages"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Fatalf("decode OpenAI request: %v", err)
-		}
+func TestMain(m *testing.M) {
+	// Never spawn the real claude CLI from tests unless a test stubs it.
+	runClaude = func(string, []string, string) (string, error) {
+		return "", errors.New("claude CLI not stubbed in test")
+	}
+	os.Exit(m.Run())
+}
 
-		var systemMessage string
-		for _, message := range request.Messages {
-			if message.Role == "system" {
-				systemMessage = message.Content
-				break
+func stubClaude(t *testing.T, fn func(command string, args []string, stdin string) (string, error)) {
+	t.Helper()
+	old := runClaude
+	runClaude = fn
+	t.Cleanup(func() { runClaude = old })
+}
+
+func argValue(args []string, flag string) (string, bool) {
+	for i, arg := range args {
+		if arg == flag && i+1 < len(args) {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+func TestClaudeSummarizeRunsNonInteractiveCLIWithInstructions(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+	cfg = Config{}
+	cfg.Claude.Model = "test-model"
+
+	stubClaude(t, func(command string, args []string, stdin string) (string, error) {
+		if command != "claude" {
+			t.Errorf("command = %q, want claude", command)
+		}
+		for _, flag := range []string{"--print", "--no-session-persistence", "--strict-mcp-config"} {
+			if !slices.Contains(args, flag) {
+				t.Errorf("args missing %s: %q", flag, args)
 			}
 		}
+		if model, _ := argValue(args, "--model"); model != "test-model" {
+			t.Errorf("model = %q, want test-model", model)
+		}
+		if tools, ok := argValue(args, "--tools"); !ok || tools != "" {
+			t.Errorf("tools must be disabled, got %q (present=%v)", tools, ok)
+		}
+		systemPrompt, _ := argValue(args, "--system-prompt")
 		for _, instruction := range []string{
 			"one to three highest-impact outcomes",
 			"state a concrete action and the affected capability, feature, or defect",
@@ -45,26 +70,79 @@ func TestOpenAISummarizeSendsExplicitSummaryInstructions(t *testing.T) {
 			"Write one readable line",
 			"maximum 280 characters",
 		} {
-			if !strings.Contains(systemMessage, instruction) {
-				t.Errorf("system message missing %q: %q", instruction, systemMessage)
+			if !strings.Contains(systemPrompt, instruction) {
+				t.Errorf("system prompt missing %q: %q", instruction, systemPrompt)
 			}
 		}
+		if !strings.Contains(stdin, "feat: filter projects") {
+			t.Errorf("stdin missing commit text: %q", stdin)
+		}
+		return "  Added project filtering\n", nil
+	})
 
-		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{
-				"message": map[string]string{"content": "Added project filtering"},
-			}},
-		})
-	}))
-	defer server.Close()
-	openAIBaseURL = server.URL
-
-	description, err := openAISummarize("feat: filter projects")
+	description, err := claudeSummarize("feat: filter projects")
 	if err != nil {
-		t.Fatalf("openAISummarize returned error: %v", err)
+		t.Fatalf("claudeSummarize returned error: %v", err)
 	}
 	if description != "Added project filtering" {
-		t.Fatalf("description = %q, want unchanged response", description)
+		t.Fatalf("description = %q, want trimmed response", description)
+	}
+}
+
+func TestClaudeSummarizeDefaultsCommandAndModel(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+	cfg = Config{}
+
+	stubClaude(t, func(command string, args []string, stdin string) (string, error) {
+		if command != defaultClaudeCommand {
+			t.Errorf("command = %q, want %q", command, defaultClaudeCommand)
+		}
+		if model, _ := argValue(args, "--model"); model != defaultClaudeModel {
+			t.Errorf("model = %q, want %q", model, defaultClaudeModel)
+		}
+		return "ok", nil
+	})
+	if _, err := claudeSummarize("x"); err != nil {
+		t.Fatalf("claudeSummarize returned error: %v", err)
+	}
+
+	cfg.Claude.Command = "/opt/bin/claude"
+	stubClaude(t, func(command string, args []string, stdin string) (string, error) {
+		if command != "/opt/bin/claude" {
+			t.Errorf("command = %q, want configured path", command)
+		}
+		return "ok", nil
+	})
+	if _, err := claudeSummarize("x"); err != nil {
+		t.Fatalf("claudeSummarize returned error: %v", err)
+	}
+}
+
+func TestClaudeSummarizeFailsOnErrorOrEmptyOutput(t *testing.T) {
+	stubClaude(t, func(string, []string, string) (string, error) {
+		return "", errors.New("boom")
+	})
+	if _, err := claudeSummarize("x"); err == nil {
+		t.Fatal("expected error when CLI fails")
+	}
+
+	stubClaude(t, func(string, []string, string) (string, error) {
+		return "  \n", nil
+	})
+	if _, err := claudeSummarize("x"); err == nil {
+		t.Fatal("expected error on empty output")
+	}
+}
+
+func TestRunClaudeReportsStderrOnFailure(t *testing.T) {
+	_, err := realRunClaude("sh", []string{"-c", "echo nope >&2; exit 3"}, "")
+	if err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("err = %v, want stderr detail", err)
+	}
+	out, err := realRunClaude("cat", nil, "hello")
+	if err != nil || out != "hello" {
+		t.Fatalf("runClaude(cat) = %q, %v; want stdin echoed", out, err)
 	}
 }
 
@@ -263,14 +341,14 @@ func TestStartCommandPrintsCalendarHintWhenConfigured(t *testing.T) {
 }
 
 func TestStopCommandPrintsNoCalendarOutputWhenUnconfigured(t *testing.T) {
-	oldCfg, oldTogglBase, oldOpenAIBase, oldNow := cfg, togglBaseURL, openAIBaseURL, nowFunc
+	oldCfg, oldTogglBase, oldNow := cfg, togglBaseURL, nowFunc
 	defer func() {
-		cfg, togglBaseURL, openAIBaseURL, nowFunc = oldCfg, oldTogglBase, oldOpenAIBase, oldNow
+		cfg, togglBaseURL, nowFunc = oldCfg, oldTogglBase, oldNow
 	}()
+	stubClaude(t, func(string, []string, string) (string, error) { return "Did focused work", nil })
 
 	nowFunc = func() time.Time { return time.Date(2026, 6, 9, 12, 0, 0, 0, time.UTC) }
 	cfg.Toggl.WorkspaceID = 123
-	cfg.OpenAI.Model = "test"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -278,15 +356,12 @@ func TestStopCommandPrintsNoCalendarOutputWhenUnconfigured(t *testing.T) {
 			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 99, Workspace: 123, Project: 10, Start: time.Date(2026, 6, 9, 10, 0, 0, 0, time.UTC)})
 		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/99":
 			w.WriteHeader(http.StatusOK)
-		case r.Method == "POST" && r.URL.Path == "/openai":
-			json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": "Did focused work"}}}})
 		default:
 			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
 		}
 	}))
 	defer server.Close()
 	togglBaseURL = server.URL + "/api/"
-	openAIBaseURL = server.URL + "/openai"
 
 	output, err := captureStdout(func() error { return stopCmd().RunE(stopCmd(), nil) })
 	if err != nil {

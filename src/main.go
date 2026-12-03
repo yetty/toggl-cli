@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,10 +32,10 @@ type Config struct {
 		WorkspaceID int    `yaml:"workspace_id"`
 		ProjectID   int    `yaml:"project_id"`
 	} `yaml:"toggl"`
-	OpenAI struct {
-		APIKey string `yaml:"api_key"`
-		Model  string `yaml:"model"`
-	} `yaml:"openai"`
+	Claude struct {
+		Command string `yaml:"command"`
+		Model   string `yaml:"model"`
+	} `yaml:"claude"`
 	Git struct {
 		User string `yaml:"user"`
 	} `yaml:"git"`
@@ -129,9 +130,15 @@ type googleCalendarEventsResponse struct {
 
 const worklogFile = "toggl-worklog.txt"
 
+const (
+	defaultClaudeCommand = "claude"
+	defaultClaudeModel   = "haiku"
+	claudeTimeout        = 2 * time.Minute
+)
+
 const badSummaryText = "Sure! Please provide the details of your commits so I can generate a concise summary for you."
 
-const openAISystemPrompt = `You summarize Git commits and work logs for Toggl time entry descriptions.
+const summarySystemPrompt = `You summarize Git commits and work logs for Toggl time entry descriptions.
 Infer the one to three highest-impact outcomes from the supplied commits and work log.
 For each selected outcome, state a concrete action and the affected capability, feature, or defect.
 Include an issue identifier only when it identifies a selected high-impact outcome; do not list every issue or pull request.
@@ -145,7 +152,6 @@ var (
 	cfg             Config
 	cfgPath         string
 	togglBaseURL    = "https://api.track.toggl.com/api/v9/"
-	openAIBaseURL   = "https://api.openai.com/v1/chat/completions"
 	calendarBaseURL = "https://www.googleapis.com/calendar/v3/"
 	nowFunc         = time.Now
 )
@@ -197,9 +203,6 @@ func loadConfig() error {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return err
 	}
-	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
-		cfg.OpenAI.APIKey = key
-	}
 	return nil
 }
 
@@ -246,54 +249,73 @@ func togglRequestChecked(method, path string, body io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func openAISummarize(text string) (string, error) {
-	reqBody := map[string]interface{}{
-		"model": cfg.OpenAI.Model,
-		"messages": []map[string]string{
-			{
-				"role":    "system",
-				"content": openAISystemPrompt,
-			},
-			{
-				"role": "user",
-				"content": `Here are the commits I made in my repositories:
+// runClaude executes the Claude Code CLI with args, feeding stdin, and
+// returns its stdout. Tests replace it to avoid spawning a real process.
+var runClaude = func(command string, args []string, stdin string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), claudeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, command, args...)
+	// Run outside any project so no CLAUDE.md or project settings leak in.
+	cmd.Dir = os.TempDir()
+	cmd.Stdin = strings.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if len(detail) > 300 {
+			detail = detail[:300]
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("claude CLI timed out after %s", claudeTimeout)
+		}
+		if detail != "" {
+			return "", fmt.Errorf("claude CLI failed: %v: %s", err, detail)
+		}
+		return "", fmt.Errorf("claude CLI failed: %v", err)
+	}
+	return stdout.String(), nil
+}
+
+func claudeSummarize(text string) (string, error) {
+	command := cfg.Claude.Command
+	if command == "" {
+		command = defaultClaudeCommand
+	}
+	model := cfg.Claude.Model
+	if model == "" {
+		model = defaultClaudeModel
+	}
+	args := []string{
+		"--print",
+		"--output-format", "text",
+		"--model", model,
+		"--no-session-persistence",
+		"--tools", "",
+		"--strict-mcp-config",
+		"--setting-sources", "",
+		"--system-prompt", summarySystemPrompt,
+	}
+	userPrompt := `Here are the commits I made in my repositories:
 
 ` + text + `
 
-Generate a one-line Toggl description.`,
-			},
-		},
-	}
+Generate a one-line Toggl description.`
 
-	buf, _ := json.Marshal(reqBody)
-	req, _ := http.NewRequest("POST", openAIBaseURL, bytes.NewBuffer(buf))
-	req.Header.Set("Authorization", "Bearer "+cfg.OpenAI.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
+	out, err := runClaude(command, args, userPrompt)
 	if err != nil {
+		logf("claude summarize failed model=%s: %v", model, err)
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		logf("openai summarize -> %s", resp.Status)
-		return "", fmt.Errorf("OpenAI API error: %s", resp.Status)
+	summary := strings.TrimSpace(out)
+	if summary == "" {
+		return "", fmt.Errorf("claude CLI returned an empty summary")
 	}
-	logf("openai summarize ok model=%s", cfg.OpenAI.Model)
-	var result struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
-	}
-	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("no completion returned")
-	}
-	return result.Choices[0].Message.Content, nil
+	logf("claude summarize ok model=%s", model)
+	return summary, nil
 }
 
 // --- Helper functions ---
@@ -897,13 +919,13 @@ func getDescriptionFromReader(promptText string, reader *bufio.Reader) string {
 	}
 
 	prompt := fmt.Sprintf("Summarize these git commits and work log:\n\n%s", promptText)
-	summary, err := openAISummarize(prompt)
+	summary, err := claudeSummarize(prompt)
 	if err != nil {
 		fmt.Printf("Error: %v\n", err)
 		fmt.Printf("\nCollected data:\n%s\n\n", promptText)
 		summary = promptManualDescriptionFromReader("AI summarization failed. Enter description manually (or press Enter to skip): ", reader)
 		if summary == "" {
-			fmt.Println("Skipped description. Check your OpenAI API key in ~/.toggl.yaml")
+			fmt.Println("Skipped description. Check that the `claude` CLI is installed and logged in.")
 		}
 	}
 	return summary

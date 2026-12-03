@@ -8,7 +8,7 @@ The CLI SHALL load configuration from a file named `.toggl.yaml` in the current 
 
 #### Scenario: Valid configuration is available
 - **WHEN** the user runs the CLI and `~/.toggl.yaml` exists with valid YAML
-- **THEN** the CLI loads Toggl, OpenAI, git, repository, project, and optional calendar workload configuration fields from that file
+- **THEN** the CLI loads Toggl, Claude, git, repository, project, and optional calendar workload configuration fields from that file
 
 #### Scenario: Configuration file cannot be read
 - **WHEN** the user runs the CLI and `~/.toggl.yaml` cannot be read
@@ -25,16 +25,16 @@ The CLI SHALL support Toggl configuration containing `api_key`, `workspace_id`, 
 - **WHEN** the user runs `toggl start`
 - **THEN** the CLI uses `toggl.workspace_id` and `toggl.project_id` from configuration to create the running time entry
 
-### Requirement: Support OpenAI configuration fields and environment override
-The CLI SHALL support OpenAI configuration containing `api_key` and `model`, and SHALL let the `OPENAI_API_KEY` environment variable override the configured OpenAI API key when present.
+### Requirement: Support optional Claude configuration fields
+The CLI SHALL support an optional `claude` section containing `command` (path or name of the Claude Code CLI) and `model`. Authentication is handled by the Claude Code CLI itself.
 
-#### Scenario: Environment OpenAI key is present
-- **WHEN** `OPENAI_API_KEY` is set before the CLI loads configuration
-- **THEN** the CLI uses the environment value as the OpenAI API key instead of `openai.api_key` from `~/.toggl.yaml`
+#### Scenario: Claude section is absent
+- **WHEN** `~/.toggl.yaml` has no `claude` section
+- **THEN** the CLI runs `claude` from `PATH` with model `haiku`
 
-#### Scenario: Environment OpenAI key is absent
-- **WHEN** `OPENAI_API_KEY` is not set before the CLI loads configuration
-- **THEN** the CLI uses `openai.api_key` from `~/.toggl.yaml`
+#### Scenario: Claude section is configured
+- **WHEN** `claude.command` or `claude.model` is set
+- **THEN** the CLI uses those values when running the summarizer
 
 ### Requirement: Support git and repository configuration
 The CLI SHALL support `git.user`, a legacy top-level `repositories` list, and a `projects` map whose entries contain `project_id` and `repositories`.

@@ -53,11 +53,11 @@ The backfill workflow SHALL consider an entry fillable only when it has a closed
 For each fillable entry, the backfill workflow SHALL collect configured legacy repository commits in that entry's time window and obtain a proposed description using the same summary/manual fallback behavior as the non-split `toggl stop` path, without reading or deleting the temporary worklog file.
 
 #### Scenario: Proposal is generated from commits
-- **WHEN** a fillable entry has collected commits and OpenAI returns a non-empty summary
+- **WHEN** a fillable entry has collected commits and Claude returns a non-empty summary
 - **THEN** the workflow presents that summary as the proposed description for the entry
 
 #### Scenario: Manual proposal is provided
-- **WHEN** a fillable entry has no prompt text or OpenAI summarization fails and the user provides manual text
+- **WHEN** a fillable entry has no prompt text or Claude summarization fails and the user provides manual text
 - **THEN** the workflow presents the manual text as the proposed description for the entry
 
 #### Scenario: Proposal is skipped

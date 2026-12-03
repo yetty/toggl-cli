@@ -40,8 +40,8 @@ The CLI SHALL generate a description for each project split using only commits b
 
 #### Scenario: Multiple project splits have different commits
 - **WHEN** a stopped session has commits for project A and project B
-- **THEN** the OpenAI prompt for project A includes project A commits and excludes project B commits
-- **THEN** the OpenAI prompt for project B includes project B commits and excludes project A commits
+- **THEN** the Claude prompt for project A includes project A commits and excludes project B commits
+- **THEN** the Claude prompt for project B includes project B commits and excludes project A commits
 
 #### Scenario: Split description cannot be produced
 - **WHEN** a project split receives an empty description
