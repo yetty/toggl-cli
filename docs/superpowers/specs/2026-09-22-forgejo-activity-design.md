@@ -1,6 +1,6 @@
 # Forgejo Activity in Toggl Summaries Design
 
-Status: Approved
+Status: Superseded (Forgejo support removed; only GitHub is used now)
 
 ## Goal
 
