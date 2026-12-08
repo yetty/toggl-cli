@@ -658,6 +658,54 @@ func TestTrackCommandReturnsCalendarErrors(t *testing.T) {
 	}
 }
 
+func TestTrackCommandReturnsNextMonthCalendarErrors(t *testing.T) {
+	oldCfg, oldTogglBase, oldCalendarBase, oldNow := cfg, togglBaseURL, calendarBaseURL, nowFunc
+	defer func() {
+		cfg, togglBaseURL, calendarBaseURL, nowFunc = oldCfg, oldTogglBase, oldCalendarBase, oldNow
+	}()
+
+	nowFunc = func() time.Time { return time.Date(2026, 6, 9, 12, 0, 0, 0, time.UTC) }
+	cfg = Config{}
+	cfg.Calendar.ID = "calendar@example.com"
+	cfg.Calendar.APIKey = "key"
+	cfg.Calendar.EventNames = []string{"Deep Work"}
+	cfg.Calendar.MonthlyHourBudget = 10
+	cfg.Calendar.ProjectIDs = []int{10}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode([]TogglTimeEntry{})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/calendar/calendars/"):
+			timeMin := r.URL.Query().Get("timeMin")
+			switch {
+			case strings.HasPrefix(timeMin, "2026-06-01"):
+				json.NewEncoder(w).Encode(googleCalendarEventsResponse{})
+			case strings.HasPrefix(timeMin, "2026-07-01"):
+				http.Error(w, "calendar unavailable", http.StatusServiceUnavailable)
+			default:
+				t.Fatalf("unexpected calendar timeMin %q", timeMin)
+			}
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+	calendarBaseURL = server.URL + "/calendar/"
+
+	output, err := captureStdout(func() error { return trackCmd().RunE(trackCmd(), nil) })
+	if err == nil {
+		t.Fatal("track command should return next-month calendar errors")
+	}
+	if !strings.Contains(err.Error(), "Google Calendar API error: 503 Service Unavailable") {
+		t.Fatalf("error = %q, want calendar failure reason", err.Error())
+	}
+	if strings.Contains(output, "Calendar workload") {
+		t.Fatalf("track should not print a partial overview on next-month failure: %q", output)
+	}
+}
+
 func TestRootCommandIncludesTrack(t *testing.T) {
 	cmd := rootCmd()
 	for _, command := range cmd.Commands() {
