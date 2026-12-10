@@ -642,38 +642,143 @@ func createTimeEntry(split ProjectSplit, description string, workspaceID int) (i
 	return created.ID, nil
 }
 
-func collectCommits(entry TogglTimeEntry) []string {
-	var allCommits []string
-	for _, repoPath := range cfg.Repositories {
-		repo := expandRepoPath(repoPath)
-		args := append(gitLogBaseArgs(repo),
-			fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
-			fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
-			fmt.Sprintf("--author=%s", cfg.Git.User),
-			"--pretty=format:%s",
-		)
-		cmd := exec.Command("git", args...)
-		out, err := cmd.Output()
+// gitCommit is one commit returned by userCommits.
+type gitCommit struct {
+	Hash    string
+	Time    time.Time
+	Subject string
+}
+
+// coAuthorGrepPattern matches a Co-authored-by trailer line that names the
+// configured git user. It is a basic regular expression, like --author, so a
+// user pattern such as `Jane Doe\|jane@example.com` works in both queries.
+func coAuthorGrepPattern(user string) string {
+	return `^Co-authored-by:.*\(` + user + `\)`
+}
+
+// userCommits returns the commits in repo within the entry window that the
+// configured git user authored or co-authored through a Co-authored-by
+// trailer. git combines --author and --grep with AND, so it runs one query for
+// each and merges the results by hash. Commits are ordered newest first.
+func userCommits(repo string, entry TogglTimeEntry) ([]gitCommit, error) {
+	base := append(gitLogBaseArgs(repo),
+		fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
+		fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
+		"--pretty=format:%H%x09%cI%x09%s",
+	)
+	queries := [][]string{
+		{fmt.Sprintf("--author=%s", cfg.Git.User)},
+		{"--regexp-ignore-case", fmt.Sprintf("--grep=%s", coAuthorGrepPattern(cfg.Git.User))},
+	}
+
+	repoName := filepath.Base(repo)
+	seen := map[string]bool{}
+	var commits []gitCommit
+	for _, query := range queries {
+		args := append(append([]string(nil), base...), query...)
+		out, err := exec.Command("git", args...).Output()
 		if err != nil {
-			name := filepath.Base(repo)
-			var reason string
-			if _, statErr := os.Stat(repo); os.IsNotExist(statErr) {
-				reason = "path not found"
-			} else {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not a git repository") {
-					reason = "not a git repository"
-				} else {
-					reason = err.Error()
-				}
+			return nil, err
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if line == "" {
+				continue
 			}
-			fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", name, reason)
+			parts := strings.SplitN(line, "\t", 3)
+			if len(parts) != 3 {
+				fmt.Fprintf(os.Stderr, "Warning: skipping malformed git log line in %s: %s\n", repoName, line)
+				continue
+			}
+			if seen[parts[0]] {
+				continue
+			}
+			commitTime, err := time.Parse(time.RFC3339, parts[1])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping commit with malformed timestamp in %s: %s\n", repoName, parts[1])
+				continue
+			}
+			seen[parts[0]] = true
+			commits = append(commits, gitCommit{Hash: parts[0], Time: commitTime, Subject: parts[2]})
+		}
+	}
+	sort.SliceStable(commits, func(i, j int) bool { return commits[i].Time.After(commits[j].Time) })
+	return commits, nil
+}
+
+// repoSkipReason explains why git could not read a configured repository.
+func repoSkipReason(repo string, err error) string {
+	if _, statErr := os.Stat(repo); os.IsNotExist(statErr) {
+		return "path not found"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not a git repository") {
+		return "not a git repository"
+	}
+	return err.Error()
+}
+
+// warnedRepos holds the repositories already warned about in this run, so a
+// command that scans many entries warns about each broken repository once.
+var warnedRepos = map[string]bool{}
+
+func resetRepoWarnings() {
+	warnedRepos = map[string]bool{}
+}
+
+func warnSkippedRepo(repo string, err error) {
+	key := filepath.Clean(repo)
+	if warnedRepos[key] {
+		return
+	}
+	warnedRepos[key] = true
+	fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", filepath.Base(repo), repoSkipReason(repo, err))
+}
+
+// commitRepositories returns every configured repository: the top-level
+// `repositories` list followed by each project's repositories, by project
+// name. A path listed more than once is returned once.
+func commitRepositories() []string {
+	paths := append([]string(nil), cfg.Repositories...)
+	projectNames := make([]string, 0, len(cfg.Projects))
+	for projectName := range cfg.Projects {
+		projectNames = append(projectNames, projectName)
+	}
+	sort.Strings(projectNames)
+	for _, projectName := range projectNames {
+		paths = append(paths, cfg.Projects[projectName].Repositories...)
+	}
+
+	seen := map[string]bool{}
+	var repos []string
+	for _, path := range paths {
+		repo := filepath.Clean(expandRepoPath(path))
+		if seen[repo] {
 			continue
 		}
-		if len(out) > 0 {
-			repoName := filepath.Base(repo)
-			allCommits = append(allCommits, fmt.Sprintf("Repository: %s\n%s", repoName, string(out)))
+		seen[repo] = true
+		repos = append(repos, repo)
+	}
+	return repos
+}
+
+// collectCommits collects the user's commit subjects from every configured
+// repository. It is the fallback when no commit maps to a Toggl project.
+func collectCommits(entry TogglTimeEntry) []string {
+	var allCommits []string
+	for _, repo := range commitRepositories() {
+		commits, err := userCommits(repo, entry)
+		if err != nil {
+			warnSkippedRepo(repo, err)
+			continue
 		}
+		if len(commits) == 0 {
+			continue
+		}
+		subjects := make([]string, 0, len(commits))
+		for _, commit := range commits {
+			subjects = append(subjects, commit.Subject)
+		}
+		allCommits = append(allCommits, fmt.Sprintf("Repository: %s\n%s", filepath.Base(repo), strings.Join(subjects, "\n")))
 	}
 	return allCommits
 }
@@ -690,52 +795,19 @@ func collectProjectCommits(entry TogglTimeEntry) []ProjectCommit {
 		project := cfg.Projects[projectName]
 		for _, repoPath := range project.Repositories {
 			repo := expandRepoPath(repoPath)
-			args := append(gitLogBaseArgs(repo),
-				fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
-				fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
-				fmt.Sprintf("--author=%s", cfg.Git.User),
-				"--pretty=format:%cI%x09%s",
-			)
-			cmd := exec.Command("git", args...)
-			out, err := cmd.Output()
+			repoCommits, err := userCommits(repo, entry)
 			if err != nil {
-				name := filepath.Base(repo)
-				var reason string
-				if _, statErr := os.Stat(repo); os.IsNotExist(statErr) {
-					reason = "path not found"
-				} else {
-					var exitErr *exec.ExitError
-					if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not a git repository") {
-						reason = "not a git repository"
-					} else {
-						reason = err.Error()
-					}
-				}
-				fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", name, reason)
+				warnSkippedRepo(repo, err)
 				continue
 			}
-
-			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-				if line == "" {
-					continue
-				}
-				parts := strings.SplitN(line, "\t", 2)
-				if len(parts) != 2 {
-					fmt.Fprintf(os.Stderr, "Warning: skipping malformed git log line in %s: %s\n", filepath.Base(repo), line)
-					continue
-				}
-				commitTime, err := time.Parse(time.RFC3339, parts[0])
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: skipping commit with malformed timestamp in %s: %s\n", filepath.Base(repo), parts[0])
-					continue
-				}
+			for _, commit := range repoCommits {
 				commits = append(commits, ProjectCommit{
 					ProjectName: projectName,
 					ProjectID:   project.ProjectID,
 					RepoName:    filepath.Base(repo),
 					RepoPath:    repo,
-					Subject:     parts[1],
-					Time:        commitTime,
+					Subject:     commit.Subject,
+					Time:        commit.Time,
 				})
 			}
 		}
@@ -802,17 +874,46 @@ func dedupeCommits(commits []ProjectCommit) []ProjectCommit {
 	return result
 }
 
-func describeProjectSplits(splits []ProjectSplit, commits []ProjectCommit) ([]ProjectSplit, bool) {
+func describeProjectSplits(splits []ProjectSplit, commits []ProjectCommit, reader *bufio.Reader) ([]ProjectSplit, bool) {
 	for i, split := range splits {
 		projectCommits := filterProjectCommits(commits, split)
 		promptText := buildPromptText(formatProjectCommits(projectCommits), "")
-		description := getDescription(promptText)
+		description := getDescriptionFromReader(promptText, reader)
 		if description == "" {
 			return splits, false
 		}
 		splits[i].Description = description
 	}
 	return splits, true
+}
+
+// entryProposal is a proposed description for a time entry. When the user's
+// commits map to configured projects, Splits holds one described split per
+// project; otherwise Description holds a single description for the entry.
+type entryProposal struct {
+	Splits      []ProjectSplit
+	Description string
+}
+
+// proposeEntryDescription collects the user's commits in the entry window and
+// proposes a description. stop, fill-empty-descriptions and repair-summaries
+// all use it, so they see the same commits. It returns false when no
+// description was obtained.
+func proposeEntryDescription(entry TogglTimeEntry, worklog string, reader *bufio.Reader) (entryProposal, bool) {
+	if len(cfg.Projects) > 0 {
+		combined := dedupeCommits(collectProjectCommits(entry))
+		mapped := filterMappedCommits(combined)
+		splits := calculateProjectSplits(entry, mapped)
+		logf("entry %d: project commits=%d mapped=%d splits=%d", entry.ID, len(combined), len(mapped), len(splits))
+		if len(splits) > 0 {
+			splits, ok := describeProjectSplits(splits, mapped, reader)
+			return entryProposal{Splits: splits}, ok
+		}
+	}
+
+	commits := collectCommits(entry)
+	description := getDescriptionFromReader(buildPromptText(commits, worklog), reader)
+	return entryProposal{Description: description}, description != ""
 }
 
 func calculateProjectSplits(entry TogglTimeEntry, commits []ProjectCommit) []ProjectSplit {
@@ -913,10 +1014,6 @@ func promptManualDescriptionFromReader(prompt string, reader *bufio.Reader) stri
 		fmt.Println("Skipped description.")
 	}
 	return summary
-}
-
-func getDescription(promptText string) string {
-	return getDescriptionFromReader(promptText, bufio.NewReader(os.Stdin))
 }
 
 func getDescriptionFromReader(promptText string, reader *bufio.Reader) string {
@@ -1035,12 +1132,33 @@ func confirmBackfillDescription(reader *bufio.Reader) bool {
 	return answer == "y" || answer == "yes"
 }
 
+// entryHeader names an existing entry before the CLI asks anything about it.
+func entryHeader(entry TogglTimeEntry) string {
+	project := "no project"
+	if entry.Project != 0 {
+		project = fmt.Sprintf("project %d", entry.Project)
+	}
+	return fmt.Sprintf("Entry %d (%s - %s, %s)", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339), project)
+}
+
+func printEntryProposal(proposal entryProposal) {
+	if len(proposal.Splits) == 0 {
+		fmt.Printf("Proposed description: %s\n", proposal.Description)
+		return
+	}
+	fmt.Println("Proposed split:")
+	for _, split := range proposal.Splits {
+		fmt.Printf("- %s (project %d) | %s -> %s | %s\n", split.ProjectName, split.ProjectID, split.Start.Format(time.RFC3339), split.Stop.Format(time.RFC3339), split.Description)
+	}
+}
+
 func fillEmptyDescriptionsCmd() *cobra.Command {
 	var startDate, endDate string
 	cmd := &cobra.Command{
 		Use:   "fill-empty-descriptions",
 		Short: "Find empty Toggl descriptions and propose replacements",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			resetRepoWarnings()
 			if (startDate == "") != (endDate == "") {
 				return fmt.Errorf("--start and --end must be provided together")
 			}
@@ -1078,24 +1196,22 @@ func fillEmptyDescriptionsCmd() *cobra.Command {
 					continue
 				}
 
-				commits := collectCommits(entry)
-				promptText := buildPromptText(commits, "")
-				description := getDescriptionFromReader(promptText, reader)
-				if description == "" {
+				fmt.Println(entryHeader(entry))
+				proposal, ok := proposeEntryDescription(entry, "", reader)
+				if !ok {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
 					skipped++
 					continue
 				}
 
 				proposed++
-				fmt.Printf("Entry %d (%s - %s)\n", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339))
-				fmt.Printf("Proposed description: %s\n", description)
+				printEntryProposal(proposal)
 				if !confirmBackfillDescription(reader) {
 					skipped++
 					continue
 				}
 
-				if err := updateEntryDescription(entry, description); err != nil {
+				if _, err := applyProjectSplits(entry, proposal.Splits, proposal.Description); err != nil {
 					return err
 				}
 				updated++
@@ -1224,6 +1340,7 @@ func stopCmd() *cobra.Command {
 		Use:   "stop",
 		Short: "Stop Toggl tracker and summarize commits",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			resetRepoWarnings()
 			entry, err := getCurrentEntry()
 			if err != nil {
 				return err
@@ -1241,46 +1358,10 @@ func stopCmd() *cobra.Command {
 				calendarStatus, calendarErr = loadWorkloadStatus()
 			}
 
-			var projectCommits []ProjectCommit
-			if len(cfg.Projects) > 0 {
-				projectCommits = collectProjectCommits(entry)
-			}
 			worklog := readWorklog()
-			logf("stop: local project commits=%d worklog=%d bytes", len(projectCommits), len(worklog))
-
-			if len(cfg.Projects) > 0 {
-				combined := dedupeCommits(projectCommits)
-				mappedCommits := filterMappedCommits(combined)
-				splits := calculateProjectSplits(entry, mappedCommits)
-				logf("stop: combined=%d mapped=%d splits=%d", len(combined), len(mappedCommits), len(splits))
-				if len(splits) > 0 {
-					var ok bool
-					splits, ok = describeProjectSplits(splits, mappedCommits)
-					if !ok {
-						os.Remove(worklogPath())
-						fmt.Println("Stopped tracking. No summary saved.")
-						if cfg.Calendar.Enabled() {
-							printCalendarResult(calendarStatus, calendarErr)
-						}
-						return nil
-					}
-					appliedSplits, err := applyProjectSplits(entry, splits, "")
-					if err != nil {
-						return err
-					}
-					os.Remove(worklogPath())
-					printProjectSplitSummary(appliedSplits)
-					if cfg.Calendar.Enabled() {
-						printCalendarResult(calendarStatus, calendarErr)
-					}
-					return nil
-				}
-			}
-
-			commits := collectCommits(entry)
-			promptText := buildPromptText(commits, worklog)
-			description := getDescription(promptText)
-			if description == "" {
+			logf("stop: worklog=%d bytes", len(worklog))
+			proposal, ok := proposeEntryDescription(entry, worklog, bufio.NewReader(os.Stdin))
+			if !ok {
 				os.Remove(worklogPath())
 				fmt.Println("Stopped tracking. No summary saved.")
 				if cfg.Calendar.Enabled() {
@@ -1289,13 +1370,17 @@ func stopCmd() *cobra.Command {
 				return nil
 			}
 
-			if err := updateEntryDescription(entry, description); err != nil {
+			appliedSplits, err := applyProjectSplits(entry, proposal.Splits, proposal.Description)
+			if err != nil {
 				return err
 			}
-
 			os.Remove(worklogPath())
 
-			printEntrySummary(entry)
+			if len(appliedSplits) > 0 {
+				printProjectSplitSummary(appliedSplits)
+			} else {
+				printEntrySummary(entry)
+			}
 			if cfg.Calendar.Enabled() {
 				printCalendarResult(calendarStatus, calendarErr)
 			}
@@ -1334,6 +1419,7 @@ func repairSummariesCmd() *cobra.Command {
 		Use:   "repair-summaries",
 		Short: "Repair Toggl entries saved with the empty-commit AI response",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			resetRepoWarnings()
 			if startDate == "" || endDate == "" {
 				return fmt.Errorf("--start and --end are required")
 			}
@@ -1343,22 +1429,21 @@ func repairSummariesCmd() *cobra.Command {
 				return err
 			}
 
+			reader := bufio.NewReader(os.Stdin)
 			repaired := 0
 			for _, entry := range entries {
 				if !isBadSummary(entry.Description) {
 					continue
 				}
 
-				fmt.Printf("Repairing entry %d (%s - %s)\n", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339))
-				commits := collectCommits(entry)
-				promptText := buildPromptText(commits, "")
-				description := getDescription(promptText)
-				if description == "" {
+				fmt.Println(entryHeader(entry))
+				proposal, ok := proposeEntryDescription(entry, "", reader)
+				if !ok {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
 					continue
 				}
 
-				if err := updateEntryDescription(entry, description); err != nil {
+				if _, err := applyProjectSplits(entry, proposal.Splits, proposal.Description); err != nil {
 					return err
 				}
 				repaired++

@@ -1,7 +1,7 @@
 # summary-repair Specification
 
 ## Purpose
-TBD - created by archiving change document-current-cli-functionality. Update Purpose after archive.
+Describe the `repair-summaries` workflow that replaces known bad AI placeholder descriptions on existing Toggl entries.
 ## Requirements
 ### Requirement: Require repair date range flags
 The CLI SHALL provide a `repair-summaries` command that requires `--start` and `--end` flags.
@@ -32,11 +32,15 @@ The repair workflow SHALL consider entries repairable only when their descriptio
 - **WHEN** a listed entry description does not match a known bad placeholder response
 - **THEN** the repair workflow leaves that entry unchanged
 
-### Requirement: Repair bad summaries using collected commits or manual fallback
-For each repairable entry, the CLI SHALL collect legacy repository commits in that entry's time window and save a new non-empty description when one is available.
+### Requirement: Repair bad summaries using stop's commit collection
+For each repairable entry, the CLI SHALL print the entry header `Entry <id> (<start> - <stop>, project <project id>)` (or `no project`), collect commits and obtain a description in the same way as `toggl stop`, and save it when one is available.
+
+#### Scenario: Commits map to configured projects
+- **WHEN** the user's commits in the entry window come from repositories under `projects.<name>.repositories` with a project ID
+- **THEN** the CLI splits the entry by project the way `toggl stop` does and saves one generated description per split
 
 #### Scenario: Repair summary is generated
-- **WHEN** a repairable entry has collected commits and Claude returns a non-empty summary
+- **WHEN** no collected commit maps to a configured project, commits exist in any configured repository, and Claude returns a non-empty summary
 - **THEN** the CLI updates that entry description with the generated summary
 
 #### Scenario: Manual repair summary is provided

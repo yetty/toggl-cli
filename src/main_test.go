@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -883,8 +884,14 @@ func TestFillEmptyDescriptionsConfirmsUpdatesAndReportsCounts(t *testing.T) {
 	if got := updated[0].Description; got != "Manual one" {
 		t.Fatalf("updated description = %q, want Manual one", got)
 	}
+	header := "Entry 1 (2026-06-01T09:00:00Z - 2026-06-01T10:00:00Z, project 10)"
+	headerAt := strings.Index(output, header)
+	promptAt := strings.Index(output, "No commits or work log entries found.")
+	if headerAt < 0 || promptAt < 0 || headerAt > promptAt {
+		t.Fatalf("entry header must come before the manual prompt: %q", output)
+	}
 	for _, want := range []string{
-		"Entry 1 (2026-06-01T09:00:00Z - 2026-06-01T10:00:00Z)",
+		"Entry 5 (2026-06-01T09:00:00Z - 2026-06-01T10:00:00Z, project 10)",
 		"Proposed description: Manual one",
 		"Skipped entry 5.",
 		"Scanned entries: 5",
@@ -1038,6 +1045,385 @@ func TestWhoamiCmdPrintsDirectUserObject(t *testing.T) {
 		t.Fatalf("whoami returned error: %v", err)
 	}
 	for _, want := range []string{"User ID: 10765898", "Full Name: Juda Kaleta", "Email: juda@example.com"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q: %q", want, output)
+		}
+	}
+}
+
+// isolateGit keeps fixture git commands away from the user's own git config.
+func isolateGit(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+func gitFixture(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+// commitFixture creates an empty commit with the given author, message and
+// author/committer time.
+func commitFixture(t *testing.T, dir, author string, when time.Time, message string) {
+	t.Helper()
+	stamp := when.Format(time.RFC3339)
+	cmd := exec.Command("git", "-C", dir, "commit", "--allow-empty", "-q", "-m", message)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME="+author,
+		"GIT_AUTHOR_EMAIL="+strings.ToLower(strings.ReplaceAll(author, " ", "."))+"@example.com",
+		"GIT_COMMITTER_NAME="+author,
+		"GIT_COMMITTER_EMAIL=committer@example.com",
+		"GIT_AUTHOR_DATE="+stamp,
+		"GIT_COMMITTER_DATE="+stamp,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit failed: %v\n%s", err, out)
+	}
+}
+
+// newCoAuthorFixtureRepo builds a repository with one commit authored by the
+// user, one authored by a bot with the user as a Co-authored-by trailer, one
+// unrelated bot commit, and one user commit outside the session window.
+func newCoAuthorFixtureRepo(t *testing.T, sessionStart time.Time) string {
+	t.Helper()
+	isolateGit(t)
+	dir := t.TempDir()
+	gitFixture(t, dir, "init", "-q")
+	commitFixture(t, dir, "Jane Doe", sessionStart.Add(-2*time.Hour), "Old work outside the window")
+	commitFixture(t, dir, "Jane Doe", sessionStart.Add(10*time.Minute), "Hand-written change")
+	commitFixture(t, dir, "agents[bot]", sessionStart.Add(20*time.Minute),
+		"Agent change for the user\n\nCo-Authored-By: Some Model <noreply@example.com>\nCo-authored-by: Jane Doe <jane@example.com>")
+	commitFixture(t, dir, "agents[bot]", sessionStart.Add(30*time.Minute),
+		"Agent change for someone else\n\nCo-authored-by: John Roe <john@example.com>")
+	return dir
+}
+
+func TestCollectCommitsMatchesAuthorOrCoAuthorTrailer(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = "Jane Doe"
+	cfg.Repositories = []string{repo}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectCommits(entry)
+	if len(commits) != 1 {
+		t.Fatalf("collectCommits returned %d sections, want 1: %q", len(commits), commits)
+	}
+	got := commits[0]
+	for _, want := range []string{"Hand-written change", "Agent change for the user"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("collected commits missing %q: %q", want, got)
+		}
+	}
+	for _, unwanted := range []string{"someone else", "Old work"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("collected commits unexpectedly include %q: %q", unwanted, got)
+		}
+	}
+	if strings.Count(got, "Hand-written change") != 1 {
+		t.Fatalf("collected commits contain duplicates: %q", got)
+	}
+}
+
+func TestCollectProjectCommitsMatchesAuthorOrCoAuthorTrailer(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = "Jane Doe"
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectProjectCommits(entry)
+	var subjects []string
+	for _, commit := range commits {
+		if commit.ProjectID != 42 || commit.ProjectName != "web" {
+			t.Fatalf("commit has wrong project: %+v", commit)
+		}
+		subjects = append(subjects, commit.Subject)
+	}
+	want := []string{"Hand-written change", "Agent change for the user"}
+	if !slices.Equal(subjects, want) {
+		t.Fatalf("project commit subjects = %q, want %q", subjects, want)
+	}
+	if !commits[1].Time.Equal(start.Add(20 * time.Minute)) {
+		t.Fatalf("co-authored commit time = %s, want %s", commits[1].Time, start.Add(20*time.Minute))
+	}
+}
+
+func TestCollectCommitsAcceptsAlternationInGitUser(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = `Nobody\|jane@example.com`
+	cfg.Repositories = []string{repo}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectCommits(entry)
+	if len(commits) != 1 || !strings.Contains(commits[0], "Agent change for the user") || strings.Contains(commits[0], "Hand-written") {
+		t.Fatalf("collectCommits = %q, want only the trailer match", commits)
+	}
+}
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	fn()
+	w.Close()
+	os.Stderr = oldStderr
+	var buf bytes.Buffer
+	io.Copy(&buf, r)
+	return buf.String()
+}
+
+func TestMissingRepositoryIsWarnedOncePerRun(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	missing := t.TempDir() + "/gone"
+	cfg = Config{}
+	cfg.Repositories = []string{missing}
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{missing}}}
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	entries := []TogglTimeEntry{
+		{ID: 1, Start: start, Stop: start.Add(time.Hour)},
+		{ID: 2, Start: start.Add(2 * time.Hour), Stop: start.Add(3 * time.Hour)},
+	}
+
+	resetRepoWarnings()
+	stderr := captureStderr(t, func() {
+		for _, entry := range entries {
+			collectProjectCommits(entry)
+			collectCommits(entry)
+		}
+	})
+	if got := strings.Count(stderr, "Warning: skipping gone (path not found)"); got != 1 {
+		t.Fatalf("warning printed %d times, want 1: %q", got, stderr)
+	}
+
+	resetRepoWarnings()
+	stderr = captureStderr(t, func() { collectCommits(entries[0]) })
+	if got := strings.Count(stderr, "Warning: skipping gone"); got != 1 {
+		t.Fatalf("warning after reset printed %d times, want 1: %q", got, stderr)
+	}
+}
+
+func TestStopCommandCountsCoAuthoredProjectCommits(t *testing.T) {
+	oldCfg, oldTogglBase, oldNow := cfg, togglBaseURL, nowFunc
+	defer func() { cfg, togglBaseURL, nowFunc = oldCfg, oldTogglBase, oldNow }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	t.Setenv("TMPDIR", t.TempDir()) // no stray worklog
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+	nowFunc = func() time.Time { return start.Add(time.Hour) }
+
+	var prompts []string
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		prompts = append(prompts, stdin)
+		return "Shipped the agent change", nil
+	})
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries/current":
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 99, Workspace: 123, Start: start})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/99":
+			var entry TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&entry)
+			saved = append(saved, entry)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	output, err := captureStdout(func() error { return stopCmd().RunE(stopCmd(), nil) })
+	if err != nil {
+		t.Fatalf("stop returned error: %v", err)
+	}
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "Agent change for the user") {
+		t.Fatalf("claude prompts = %q, want the co-authored commit", prompts)
+	}
+	last := saved[len(saved)-1]
+	if last.Description != "Shipped the agent change" || last.Project != 42 {
+		t.Fatalf("saved entry = %+v, want description and project 42", last)
+	}
+	if !strings.Contains(output, "web (project 42)") {
+		t.Fatalf("output missing split summary: %q", output)
+	}
+}
+
+func TestCollectCommitsScansProjectRepositoriesToo(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = "Jane Doe"
+	cfg.Repositories = []string{repo}
+	// Listed again under a project without a Toggl project ID: the fallback
+	// must still scan it, but only once.
+	cfg.Projects = map[string]ProjectConfig{"unmapped": {Repositories: []string{repo}}}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectCommits(entry)
+	if len(commits) != 1 {
+		t.Fatalf("collectCommits returned %d sections, want 1: %q", len(commits), commits)
+	}
+
+	cfg.Repositories = nil
+	commits = collectCommits(entry)
+	if len(commits) != 1 || !strings.Contains(commits[0], "Agent change for the user") {
+		t.Fatalf("collectCommits without legacy repositories = %q, want the project repository", commits)
+	}
+}
+
+func TestFillEmptyDescriptionsUsesProjectCommitsAndSplits(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	missing := t.TempDir() + "/gone"
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Repositories = []string{missing}
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		if !strings.Contains(stdin, "Agent change for the user") {
+			t.Fatalf("prompt missing the co-authored commit: %q", stdin)
+		}
+		return "Shipped the agent change", nil
+	})
+	entries := []TogglTimeEntry{
+		{ID: 1, Workspace: 123, Start: start, Stop: start.Add(time.Hour)},
+		{ID: 2, Workspace: 123, Start: start.Add(2 * time.Hour), Stop: start.Add(3 * time.Hour)},
+	}
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode(entries)
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			var entry TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&entry)
+			saved = append(saved, entry)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	cmd := fillEmptyDescriptionsCmd()
+	cmd.SetArgs([]string{"--start", "2026-12-08T00:00:00Z", "--end", "2026-12-09T00:00:00Z"})
+	var output string
+	stderr := captureStderr(t, func() {
+		var err error
+		output, err = captureStdoutWithStdin("y\n\n", func() error { return cmd.Execute() })
+		if err != nil {
+			t.Fatalf("fill-empty-descriptions returned error: %v", err)
+		}
+	})
+
+	if len(saved) != 1 || saved[0].Description != "Shipped the agent change" || saved[0].Project != 42 {
+		t.Fatalf("saved = %+v, want entry 1 with the summary and project 42", saved)
+	}
+	for _, want := range []string{
+		"Entry 1 (2026-12-08T09:45:00Z - 2026-12-08T10:45:00Z, no project)",
+		"- web (project 42) | 2026-12-08T09:45:00Z -> 2026-12-08T10:45:00Z | Shipped the agent change",
+		"Entry 2 (2026-12-08T11:45:00Z - 2026-12-08T12:45:00Z, no project)",
+		"Skipped entry 2.",
+		"Updated entries: 1",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q: %q", want, output)
+		}
+	}
+	if got := strings.Count(stderr, "Warning: skipping gone"); got != 1 {
+		t.Fatalf("missing-repository warning printed %d times, want 1: %q", got, stderr)
+	}
+}
+
+func TestRepairSummariesUsesProjectCommitsAndSplits(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		if !strings.Contains(stdin, "Agent change for the user") {
+			t.Fatalf("prompt missing the co-authored commit: %q", stdin)
+		}
+		return "Shipped the agent change", nil
+	})
+	entries := []TogglTimeEntry{
+		{ID: 1, Workspace: 123, Start: start, Stop: start.Add(time.Hour), Description: badSummaryText},
+		{ID: 2, Workspace: 123, Start: start, Stop: start.Add(time.Hour), Description: "Fine"},
+	}
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode(entries)
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			var entry TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&entry)
+			saved = append(saved, entry)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	cmd := repairSummariesCmd()
+	cmd.SetArgs([]string{"--start", "2026-12-08T00:00:00Z", "--end", "2026-12-09T00:00:00Z"})
+	output, err := captureStdout(func() error { return cmd.Execute() })
+	if err != nil {
+		t.Fatalf("repair-summaries returned error: %v", err)
+	}
+	if len(saved) != 1 || saved[0].Description != "Shipped the agent change" || saved[0].Project != 42 {
+		t.Fatalf("saved = %+v, want entry 1 with the summary and project 42", saved)
+	}
+	for _, want := range []string{
+		"Entry 1 (2026-12-08T09:45:00Z - 2026-12-08T10:45:00Z, no project)",
+		"Repaired 1 entries.",
+	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q: %q", want, output)
 		}
