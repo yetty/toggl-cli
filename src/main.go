@@ -726,17 +726,46 @@ func resetRepoWarnings() {
 }
 
 func warnSkippedRepo(repo string, err error) {
-	if warnedRepos[repo] {
+	key := filepath.Clean(repo)
+	if warnedRepos[key] {
 		return
 	}
-	warnedRepos[repo] = true
+	warnedRepos[key] = true
 	fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", filepath.Base(repo), repoSkipReason(repo, err))
 }
 
+// commitRepositories returns every configured repository: the top-level
+// `repositories` list followed by each project's repositories, by project
+// name. A path listed more than once is returned once.
+func commitRepositories() []string {
+	paths := append([]string(nil), cfg.Repositories...)
+	projectNames := make([]string, 0, len(cfg.Projects))
+	for projectName := range cfg.Projects {
+		projectNames = append(projectNames, projectName)
+	}
+	sort.Strings(projectNames)
+	for _, projectName := range projectNames {
+		paths = append(paths, cfg.Projects[projectName].Repositories...)
+	}
+
+	seen := map[string]bool{}
+	var repos []string
+	for _, path := range paths {
+		repo := filepath.Clean(expandRepoPath(path))
+		if seen[repo] {
+			continue
+		}
+		seen[repo] = true
+		repos = append(repos, repo)
+	}
+	return repos
+}
+
+// collectCommits collects the user's commit subjects from every configured
+// repository. It is the fallback when no commit maps to a Toggl project.
 func collectCommits(entry TogglTimeEntry) []string {
 	var allCommits []string
-	for _, repoPath := range cfg.Repositories {
-		repo := expandRepoPath(repoPath)
+	for _, repo := range commitRepositories() {
 		commits, err := userCommits(repo, entry)
 		if err != nil {
 			warnSkippedRepo(repo, err)

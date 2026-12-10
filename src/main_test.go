@@ -1270,3 +1270,29 @@ func TestStopCommandCountsCoAuthoredProjectCommits(t *testing.T) {
 		t.Fatalf("output missing split summary: %q", output)
 	}
 }
+
+func TestCollectCommitsScansProjectRepositoriesToo(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = "Jane Doe"
+	cfg.Repositories = []string{repo}
+	// Listed again under a project without a Toggl project ID: the fallback
+	// must still scan it, but only once.
+	cfg.Projects = map[string]ProjectConfig{"unmapped": {Repositories: []string{repo}}}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectCommits(entry)
+	if len(commits) != 1 {
+		t.Fatalf("collectCommits returned %d sections, want 1: %q", len(commits), commits)
+	}
+
+	cfg.Repositories = nil
+	commits = collectCommits(entry)
+	if len(commits) != 1 || !strings.Contains(commits[0], "Agent change for the user") {
+		t.Fatalf("collectCommits without legacy repositories = %q, want the project repository", commits)
+	}
+}

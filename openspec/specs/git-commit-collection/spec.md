@@ -22,12 +22,16 @@ The CLI SHALL treat a commit as the user's when `git.user` matches its author or
 - **WHEN** a commit in the entry window matches `git.user` neither as author nor through a `Co-authored-by:` trailer
 - **THEN** the CLI does not collect that commit
 
-### Requirement: Collect legacy repository commit subjects
-The CLI SHALL collect git commit subjects from configured legacy repositories for a stopped session window.
+### Requirement: Collect fallback commit subjects from all repositories
+When no collected commit maps to a configured Toggl project, the CLI SHALL collect git commit subjects from every configured repository: the union of `repositories` and `projects.<name>.repositories`.
 
-#### Scenario: Matching legacy commits exist
-- **WHEN** a repository in `repositories` contains commits by `git.user` between the stopped entry start and stop timestamps
+#### Scenario: Matching fallback commits exist
+- **WHEN** a repository in `repositories` or `projects.<name>.repositories` contains commits by `git.user` between the entry start and stop timestamps
 - **THEN** the collected commit text includes the repository name and matching commit subjects, newest first
+
+#### Scenario: Repository is listed more than once
+- **WHEN** the same repository path appears in `repositories` and under a project, or under several projects
+- **THEN** the CLI scans it once for the fallback
 
 #### Scenario: Legacy repository has no matching output
 - **WHEN** git returns no commit subjects for a configured repository
