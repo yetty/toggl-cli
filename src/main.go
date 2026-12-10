@@ -1016,10 +1016,6 @@ func promptManualDescriptionFromReader(prompt string, reader *bufio.Reader) stri
 	return summary
 }
 
-func getDescription(promptText string) string {
-	return getDescriptionFromReader(promptText, bufio.NewReader(os.Stdin))
-}
-
 func getDescriptionFromReader(promptText string, reader *bufio.Reader) string {
 	if strings.TrimSpace(promptText) == "" {
 		return promptManualDescriptionFromReader("No commits or work log entries found. Enter description manually (or press Enter to skip): ", reader)
@@ -1433,22 +1429,21 @@ func repairSummariesCmd() *cobra.Command {
 				return err
 			}
 
+			reader := bufio.NewReader(os.Stdin)
 			repaired := 0
 			for _, entry := range entries {
 				if !isBadSummary(entry.Description) {
 					continue
 				}
 
-				fmt.Printf("Repairing entry %d (%s - %s)\n", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339))
-				commits := collectCommits(entry)
-				promptText := buildPromptText(commits, "")
-				description := getDescription(promptText)
-				if description == "" {
+				fmt.Println(entryHeader(entry))
+				proposal, ok := proposeEntryDescription(entry, "", reader)
+				if !ok {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
 					continue
 				}
 
-				if err := updateEntryDescription(entry, description); err != nil {
+				if _, err := applyProjectSplits(entry, proposal.Splits, proposal.Description); err != nil {
 					return err
 				}
 				repaired++

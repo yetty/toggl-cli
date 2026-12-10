@@ -1372,3 +1372,60 @@ func TestFillEmptyDescriptionsUsesProjectCommitsAndSplits(t *testing.T) {
 		t.Fatalf("missing-repository warning printed %d times, want 1: %q", got, stderr)
 	}
 }
+
+func TestRepairSummariesUsesProjectCommitsAndSplits(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		if !strings.Contains(stdin, "Agent change for the user") {
+			t.Fatalf("prompt missing the co-authored commit: %q", stdin)
+		}
+		return "Shipped the agent change", nil
+	})
+	entries := []TogglTimeEntry{
+		{ID: 1, Workspace: 123, Start: start, Stop: start.Add(time.Hour), Description: badSummaryText},
+		{ID: 2, Workspace: 123, Start: start, Stop: start.Add(time.Hour), Description: "Fine"},
+	}
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode(entries)
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			var entry TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&entry)
+			saved = append(saved, entry)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	cmd := repairSummariesCmd()
+	cmd.SetArgs([]string{"--start", "2026-12-08T00:00:00Z", "--end", "2026-12-09T00:00:00Z"})
+	output, err := captureStdout(func() error { return cmd.Execute() })
+	if err != nil {
+		t.Fatalf("repair-summaries returned error: %v", err)
+	}
+	if len(saved) != 1 || saved[0].Description != "Shipped the agent change" || saved[0].Project != 42 {
+		t.Fatalf("saved = %+v, want entry 1 with the summary and project 42", saved)
+	}
+	for _, want := range []string{
+		"Entry 1 (2026-12-08T09:45:00Z - 2026-12-08T10:45:00Z, no project)",
+		"Repaired 1 entries.",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q: %q", want, output)
+		}
+	}
+}
