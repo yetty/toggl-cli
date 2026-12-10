@@ -1171,3 +1171,51 @@ func TestCollectCommitsAcceptsAlternationInGitUser(t *testing.T) {
 		t.Fatalf("collectCommits = %q, want only the trailer match", commits)
 	}
 }
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	fn()
+	w.Close()
+	os.Stderr = oldStderr
+	var buf bytes.Buffer
+	io.Copy(&buf, r)
+	return buf.String()
+}
+
+func TestMissingRepositoryIsWarnedOncePerRun(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	missing := t.TempDir() + "/gone"
+	cfg = Config{}
+	cfg.Repositories = []string{missing}
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{missing}}}
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	entries := []TogglTimeEntry{
+		{ID: 1, Start: start, Stop: start.Add(time.Hour)},
+		{ID: 2, Start: start.Add(2 * time.Hour), Stop: start.Add(3 * time.Hour)},
+	}
+
+	resetRepoWarnings()
+	stderr := captureStderr(t, func() {
+		for _, entry := range entries {
+			collectProjectCommits(entry)
+			collectCommits(entry)
+		}
+	})
+	if got := strings.Count(stderr, "Warning: skipping gone (path not found)"); got != 1 {
+		t.Fatalf("warning printed %d times, want 1: %q", got, stderr)
+	}
+
+	resetRepoWarnings()
+	stderr = captureStderr(t, func() { collectCommits(entries[0]) })
+	if got := strings.Count(stderr, "Warning: skipping gone"); got != 1 {
+		t.Fatalf("warning after reset printed %d times, want 1: %q", got, stderr)
+	}
+}

@@ -52,6 +52,10 @@ The CLI SHALL continue processing when a configured repository path cannot be re
 - **THEN** the CLI writes a warning to stderr identifying the repository and reason `path not found`
 - **THEN** the CLI continues with remaining repositories
 
+#### Scenario: Repository is scanned again in the same run
+- **WHEN** a command scans the same inaccessible repository more than once, for example for several entries or through both `repositories` and `projects.<name>.repositories`
+- **THEN** the CLI writes the warning for that repository only once per command run
+
 #### Scenario: Repository is not a git repository
 - **WHEN** git reports that a configured repository is not a git repository
 - **THEN** the CLI writes a warning to stderr identifying the repository and reason `not a git repository`

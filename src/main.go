@@ -717,7 +717,19 @@ func repoSkipReason(repo string, err error) string {
 	return err.Error()
 }
 
+// warnedRepos holds the repositories already warned about in this run, so a
+// command that scans many entries warns about each broken repository once.
+var warnedRepos = map[string]bool{}
+
+func resetRepoWarnings() {
+	warnedRepos = map[string]bool{}
+}
+
 func warnSkippedRepo(repo string, err error) {
+	if warnedRepos[repo] {
+		return
+	}
+	warnedRepos[repo] = true
 	fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", filepath.Base(repo), repoSkipReason(repo, err))
 }
 
@@ -1072,6 +1084,7 @@ func fillEmptyDescriptionsCmd() *cobra.Command {
 		Use:   "fill-empty-descriptions",
 		Short: "Find empty Toggl descriptions and propose replacements",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			resetRepoWarnings()
 			if (startDate == "") != (endDate == "") {
 				return fmt.Errorf("--start and --end must be provided together")
 			}
@@ -1255,6 +1268,7 @@ func stopCmd() *cobra.Command {
 		Use:   "stop",
 		Short: "Stop Toggl tracker and summarize commits",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			resetRepoWarnings()
 			entry, err := getCurrentEntry()
 			if err != nil {
 				return err
@@ -1365,6 +1379,7 @@ func repairSummariesCmd() *cobra.Command {
 		Use:   "repair-summaries",
 		Short: "Repair Toggl entries saved with the empty-commit AI response",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			resetRepoWarnings()
 			if startDate == "" || endDate == "" {
 				return fmt.Errorf("--start and --end are required")
 			}
