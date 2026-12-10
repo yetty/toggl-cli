@@ -642,38 +642,102 @@ func createTimeEntry(split ProjectSplit, description string, workspaceID int) (i
 	return created.ID, nil
 }
 
+// gitCommit is one commit returned by userCommits.
+type gitCommit struct {
+	Hash    string
+	Time    time.Time
+	Subject string
+}
+
+// coAuthorGrepPattern matches a Co-authored-by trailer line that names the
+// configured git user. It is a basic regular expression, like --author, so a
+// user pattern such as `Jane Doe\|jane@example.com` works in both queries.
+func coAuthorGrepPattern(user string) string {
+	return `^Co-authored-by:.*\(` + user + `\)`
+}
+
+// userCommits returns the commits in repo within the entry window that the
+// configured git user authored or co-authored through a Co-authored-by
+// trailer. git combines --author and --grep with AND, so it runs one query for
+// each and merges the results by hash. Commits are ordered newest first.
+func userCommits(repo string, entry TogglTimeEntry) ([]gitCommit, error) {
+	base := append(gitLogBaseArgs(repo),
+		fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
+		fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
+		"--pretty=format:%H%x09%cI%x09%s",
+	)
+	queries := [][]string{
+		{fmt.Sprintf("--author=%s", cfg.Git.User)},
+		{"--regexp-ignore-case", fmt.Sprintf("--grep=%s", coAuthorGrepPattern(cfg.Git.User))},
+	}
+
+	repoName := filepath.Base(repo)
+	seen := map[string]bool{}
+	var commits []gitCommit
+	for _, query := range queries {
+		args := append(append([]string(nil), base...), query...)
+		out, err := exec.Command("git", args...).Output()
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if line == "" {
+				continue
+			}
+			parts := strings.SplitN(line, "\t", 3)
+			if len(parts) != 3 {
+				fmt.Fprintf(os.Stderr, "Warning: skipping malformed git log line in %s: %s\n", repoName, line)
+				continue
+			}
+			if seen[parts[0]] {
+				continue
+			}
+			commitTime, err := time.Parse(time.RFC3339, parts[1])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: skipping commit with malformed timestamp in %s: %s\n", repoName, parts[1])
+				continue
+			}
+			seen[parts[0]] = true
+			commits = append(commits, gitCommit{Hash: parts[0], Time: commitTime, Subject: parts[2]})
+		}
+	}
+	sort.SliceStable(commits, func(i, j int) bool { return commits[i].Time.After(commits[j].Time) })
+	return commits, nil
+}
+
+// repoSkipReason explains why git could not read a configured repository.
+func repoSkipReason(repo string, err error) string {
+	if _, statErr := os.Stat(repo); os.IsNotExist(statErr) {
+		return "path not found"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not a git repository") {
+		return "not a git repository"
+	}
+	return err.Error()
+}
+
+func warnSkippedRepo(repo string, err error) {
+	fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", filepath.Base(repo), repoSkipReason(repo, err))
+}
+
 func collectCommits(entry TogglTimeEntry) []string {
 	var allCommits []string
 	for _, repoPath := range cfg.Repositories {
 		repo := expandRepoPath(repoPath)
-		args := append(gitLogBaseArgs(repo),
-			fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
-			fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
-			fmt.Sprintf("--author=%s", cfg.Git.User),
-			"--pretty=format:%s",
-		)
-		cmd := exec.Command("git", args...)
-		out, err := cmd.Output()
+		commits, err := userCommits(repo, entry)
 		if err != nil {
-			name := filepath.Base(repo)
-			var reason string
-			if _, statErr := os.Stat(repo); os.IsNotExist(statErr) {
-				reason = "path not found"
-			} else {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not a git repository") {
-					reason = "not a git repository"
-				} else {
-					reason = err.Error()
-				}
-			}
-			fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", name, reason)
+			warnSkippedRepo(repo, err)
 			continue
 		}
-		if len(out) > 0 {
-			repoName := filepath.Base(repo)
-			allCommits = append(allCommits, fmt.Sprintf("Repository: %s\n%s", repoName, string(out)))
+		if len(commits) == 0 {
+			continue
 		}
+		subjects := make([]string, 0, len(commits))
+		for _, commit := range commits {
+			subjects = append(subjects, commit.Subject)
+		}
+		allCommits = append(allCommits, fmt.Sprintf("Repository: %s\n%s", filepath.Base(repo), strings.Join(subjects, "\n")))
 	}
 	return allCommits
 }
@@ -690,52 +754,19 @@ func collectProjectCommits(entry TogglTimeEntry) []ProjectCommit {
 		project := cfg.Projects[projectName]
 		for _, repoPath := range project.Repositories {
 			repo := expandRepoPath(repoPath)
-			args := append(gitLogBaseArgs(repo),
-				fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
-				fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
-				fmt.Sprintf("--author=%s", cfg.Git.User),
-				"--pretty=format:%cI%x09%s",
-			)
-			cmd := exec.Command("git", args...)
-			out, err := cmd.Output()
+			repoCommits, err := userCommits(repo, entry)
 			if err != nil {
-				name := filepath.Base(repo)
-				var reason string
-				if _, statErr := os.Stat(repo); os.IsNotExist(statErr) {
-					reason = "path not found"
-				} else {
-					var exitErr *exec.ExitError
-					if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not a git repository") {
-						reason = "not a git repository"
-					} else {
-						reason = err.Error()
-					}
-				}
-				fmt.Fprintf(os.Stderr, "Warning: skipping %s (%s)\n", name, reason)
+				warnSkippedRepo(repo, err)
 				continue
 			}
-
-			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-				if line == "" {
-					continue
-				}
-				parts := strings.SplitN(line, "\t", 2)
-				if len(parts) != 2 {
-					fmt.Fprintf(os.Stderr, "Warning: skipping malformed git log line in %s: %s\n", filepath.Base(repo), line)
-					continue
-				}
-				commitTime, err := time.Parse(time.RFC3339, parts[0])
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Warning: skipping commit with malformed timestamp in %s: %s\n", filepath.Base(repo), parts[0])
-					continue
-				}
+			for _, commit := range repoCommits {
 				commits = append(commits, ProjectCommit{
 					ProjectName: projectName,
 					ProjectID:   project.ProjectID,
 					RepoName:    filepath.Base(repo),
 					RepoPath:    repo,
-					Subject:     parts[1],
-					Time:        commitTime,
+					Subject:     commit.Subject,
+					Time:        commit.Time,
 				})
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -1041,5 +1042,132 @@ func TestWhoamiCmdPrintsDirectUserObject(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q: %q", want, output)
 		}
+	}
+}
+
+// isolateGit keeps fixture git commands away from the user's own git config.
+func isolateGit(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+func gitFixture(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+// commitFixture creates an empty commit with the given author, message and
+// author/committer time.
+func commitFixture(t *testing.T, dir, author string, when time.Time, message string) {
+	t.Helper()
+	stamp := when.Format(time.RFC3339)
+	cmd := exec.Command("git", "-C", dir, "commit", "--allow-empty", "-q", "-m", message)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME="+author,
+		"GIT_AUTHOR_EMAIL="+strings.ToLower(strings.ReplaceAll(author, " ", "."))+"@example.com",
+		"GIT_COMMITTER_NAME="+author,
+		"GIT_COMMITTER_EMAIL=committer@example.com",
+		"GIT_AUTHOR_DATE="+stamp,
+		"GIT_COMMITTER_DATE="+stamp,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit failed: %v\n%s", err, out)
+	}
+}
+
+// newCoAuthorFixtureRepo builds a repository with one commit authored by the
+// user, one authored by a bot with the user as a Co-authored-by trailer, one
+// unrelated bot commit, and one user commit outside the session window.
+func newCoAuthorFixtureRepo(t *testing.T, sessionStart time.Time) string {
+	t.Helper()
+	isolateGit(t)
+	dir := t.TempDir()
+	gitFixture(t, dir, "init", "-q")
+	commitFixture(t, dir, "Jane Doe", sessionStart.Add(-2*time.Hour), "Old work outside the window")
+	commitFixture(t, dir, "Jane Doe", sessionStart.Add(10*time.Minute), "Hand-written change")
+	commitFixture(t, dir, "agents[bot]", sessionStart.Add(20*time.Minute),
+		"Agent change for the user\n\nCo-Authored-By: Some Model <noreply@example.com>\nCo-authored-by: Jane Doe <jane@example.com>")
+	commitFixture(t, dir, "agents[bot]", sessionStart.Add(30*time.Minute),
+		"Agent change for someone else\n\nCo-authored-by: John Roe <john@example.com>")
+	return dir
+}
+
+func TestCollectCommitsMatchesAuthorOrCoAuthorTrailer(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = "Jane Doe"
+	cfg.Repositories = []string{repo}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectCommits(entry)
+	if len(commits) != 1 {
+		t.Fatalf("collectCommits returned %d sections, want 1: %q", len(commits), commits)
+	}
+	got := commits[0]
+	for _, want := range []string{"Hand-written change", "Agent change for the user"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("collected commits missing %q: %q", want, got)
+		}
+	}
+	for _, unwanted := range []string{"someone else", "Old work"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("collected commits unexpectedly include %q: %q", unwanted, got)
+		}
+	}
+	if strings.Count(got, "Hand-written change") != 1 {
+		t.Fatalf("collected commits contain duplicates: %q", got)
+	}
+}
+
+func TestCollectProjectCommitsMatchesAuthorOrCoAuthorTrailer(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = "Jane Doe"
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectProjectCommits(entry)
+	var subjects []string
+	for _, commit := range commits {
+		if commit.ProjectID != 42 || commit.ProjectName != "web" {
+			t.Fatalf("commit has wrong project: %+v", commit)
+		}
+		subjects = append(subjects, commit.Subject)
+	}
+	want := []string{"Hand-written change", "Agent change for the user"}
+	if !slices.Equal(subjects, want) {
+		t.Fatalf("project commit subjects = %q, want %q", subjects, want)
+	}
+	if !commits[1].Time.Equal(start.Add(20 * time.Minute)) {
+		t.Fatalf("co-authored commit time = %s, want %s", commits[1].Time, start.Add(20*time.Minute))
+	}
+}
+
+func TestCollectCommitsAcceptsAlternationInGitUser(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Git.User = `Nobody\|jane@example.com`
+	cfg.Repositories = []string{repo}
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits := collectCommits(entry)
+	if len(commits) != 1 || !strings.Contains(commits[0], "Agent change for the user") || strings.Contains(commits[0], "Hand-written") {
+		t.Fatalf("collectCommits = %q, want only the trailer match", commits)
 	}
 }

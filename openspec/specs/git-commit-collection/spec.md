@@ -1,15 +1,33 @@
 # git-commit-collection Specification
 
 ## Purpose
-TBD - created by archiving change document-current-cli-functionality. Update Purpose after archive.
+Describe how the CLI finds the user's git commits in configured repositories for a time entry's window.
 ## Requirements
+### Requirement: Match the user as author or co-author
+The CLI SHALL treat a commit as the user's when `git.user` matches its author or a `Co-authored-by:` trailer in its message. `git.user` is a git basic regular expression, as accepted by `git log --author`.
+
+#### Scenario: Commit authored by the user
+- **WHEN** a commit in the entry window has an author name or email matching `git.user`
+- **THEN** the CLI collects that commit
+
+#### Scenario: Commit made by an agent with the user as co-author
+- **WHEN** a commit in the entry window is authored by someone else and its message has a `Co-authored-by:` trailer (any letter case) matching `git.user`
+- **THEN** the CLI collects that commit
+
+#### Scenario: Commit matches both ways
+- **WHEN** a commit matches `git.user` as author and through a `Co-authored-by:` trailer
+- **THEN** the CLI collects that commit once
+
+#### Scenario: Commit unrelated to the user
+- **WHEN** a commit in the entry window matches `git.user` neither as author nor through a `Co-authored-by:` trailer
+- **THEN** the CLI does not collect that commit
+
 ### Requirement: Collect legacy repository commit subjects
 The CLI SHALL collect git commit subjects from configured legacy repositories for a stopped session window.
 
 #### Scenario: Matching legacy commits exist
-- **WHEN** a repository in `repositories` contains commits authored by `git.user` between the stopped entry start and stop timestamps
-- **THEN** the CLI invokes `git -C <repo> log --all --since=<start> --until=<stop> --author=<git.user> --pretty=format:%s`
-- **THEN** the collected commit text includes the repository name and matching commit subjects
+- **WHEN** a repository in `repositories` contains commits by `git.user` between the stopped entry start and stop timestamps
+- **THEN** the collected commit text includes the repository name and matching commit subjects, newest first
 
 #### Scenario: Legacy repository has no matching output
 - **WHEN** git returns no commit subjects for a configured repository
@@ -19,9 +37,8 @@ The CLI SHALL collect git commit subjects from configured legacy repositories fo
 The CLI SHALL collect project-aware commit metadata from configured project repositories when project configuration exists.
 
 #### Scenario: Matching project commits exist
-- **WHEN** a repository under `projects.<name>.repositories` contains commits authored by `git.user` in the stopped entry window
-- **THEN** the CLI invokes `git -C <repo> log --all --since=<start> --until=<stop> --author=<git.user> --pretty=format:%cI%x09%s`
-- **THEN** each valid line becomes a project commit with project name, project ID, repository name, repository path, commit subject, and commit timestamp
+- **WHEN** a repository under `projects.<name>.repositories` contains commits by `git.user` in the stopped entry window
+- **THEN** each matching commit becomes a project commit with project name, project ID, repository name, repository path, commit subject, and committer timestamp
 
 #### Scenario: Multiple project commits are collected
 - **WHEN** multiple project commits are collected from configured projects
@@ -45,14 +62,14 @@ The CLI SHALL continue processing when a configured repository path cannot be re
 - **THEN** the CLI writes a warning to stderr with the git error text
 - **THEN** the CLI continues with remaining repositories
 
-### Requirement: Skip malformed project git log lines
-The CLI SHALL skip malformed project git log output lines without failing the stop workflow.
+### Requirement: Skip malformed git log lines
+The CLI SHALL skip malformed git log output lines without failing the workflow.
 
-#### Scenario: Project git log line lacks a timestamp and subject separator
-- **WHEN** a project git log output line cannot be split into timestamp and subject fields
-- **THEN** the CLI writes a warning to stderr and does not create a project commit for that line
+#### Scenario: Git log line lacks the expected fields
+- **WHEN** a git log output line cannot be split into hash, timestamp and subject fields
+- **THEN** the CLI writes a warning to stderr and does not collect a commit for that line
 
-#### Scenario: Project git log timestamp cannot be parsed
-- **WHEN** a project git log output line has an invalid RFC3339 timestamp
-- **THEN** the CLI writes a warning to stderr and does not create a project commit for that line
+#### Scenario: Git log timestamp cannot be parsed
+- **WHEN** a git log output line has an invalid RFC3339 timestamp
+- **THEN** the CLI writes a warning to stderr and does not collect a commit for that line
 
