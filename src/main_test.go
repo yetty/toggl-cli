@@ -1219,3 +1219,54 @@ func TestMissingRepositoryIsWarnedOncePerRun(t *testing.T) {
 		t.Fatalf("warning after reset printed %d times, want 1: %q", got, stderr)
 	}
 }
+
+func TestStopCommandCountsCoAuthoredProjectCommits(t *testing.T) {
+	oldCfg, oldTogglBase, oldNow := cfg, togglBaseURL, nowFunc
+	defer func() { cfg, togglBaseURL, nowFunc = oldCfg, oldTogglBase, oldNow }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	t.Setenv("TMPDIR", t.TempDir()) // no stray worklog
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+	nowFunc = func() time.Time { return start.Add(time.Hour) }
+
+	var prompts []string
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		prompts = append(prompts, stdin)
+		return "Shipped the agent change", nil
+	})
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries/current":
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 99, Workspace: 123, Start: start})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/99":
+			var entry TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&entry)
+			saved = append(saved, entry)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	output, err := captureStdout(func() error { return stopCmd().RunE(stopCmd(), nil) })
+	if err != nil {
+		t.Fatalf("stop returned error: %v", err)
+	}
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "Agent change for the user") {
+		t.Fatalf("claude prompts = %q, want the co-authored commit", prompts)
+	}
+	last := saved[len(saved)-1]
+	if last.Description != "Shipped the agent change" || last.Project != 42 {
+		t.Fatalf("saved entry = %+v, want description and project 42", last)
+	}
+	if !strings.Contains(output, "web (project 42)") {
+		t.Fatalf("output missing split summary: %q", output)
+	}
+}

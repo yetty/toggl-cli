@@ -845,17 +845,46 @@ func dedupeCommits(commits []ProjectCommit) []ProjectCommit {
 	return result
 }
 
-func describeProjectSplits(splits []ProjectSplit, commits []ProjectCommit) ([]ProjectSplit, bool) {
+func describeProjectSplits(splits []ProjectSplit, commits []ProjectCommit, reader *bufio.Reader) ([]ProjectSplit, bool) {
 	for i, split := range splits {
 		projectCommits := filterProjectCommits(commits, split)
 		promptText := buildPromptText(formatProjectCommits(projectCommits), "")
-		description := getDescription(promptText)
+		description := getDescriptionFromReader(promptText, reader)
 		if description == "" {
 			return splits, false
 		}
 		splits[i].Description = description
 	}
 	return splits, true
+}
+
+// entryProposal is a proposed description for a time entry. When the user's
+// commits map to configured projects, Splits holds one described split per
+// project; otherwise Description holds a single description for the entry.
+type entryProposal struct {
+	Splits      []ProjectSplit
+	Description string
+}
+
+// proposeEntryDescription collects the user's commits in the entry window and
+// proposes a description. stop, fill-empty-descriptions and repair-summaries
+// all use it, so they see the same commits. It returns false when no
+// description was obtained.
+func proposeEntryDescription(entry TogglTimeEntry, worklog string, reader *bufio.Reader) (entryProposal, bool) {
+	if len(cfg.Projects) > 0 {
+		combined := dedupeCommits(collectProjectCommits(entry))
+		mapped := filterMappedCommits(combined)
+		splits := calculateProjectSplits(entry, mapped)
+		logf("entry %d: project commits=%d mapped=%d splits=%d", entry.ID, len(combined), len(mapped), len(splits))
+		if len(splits) > 0 {
+			splits, ok := describeProjectSplits(splits, mapped, reader)
+			return entryProposal{Splits: splits}, ok
+		}
+	}
+
+	commits := collectCommits(entry)
+	description := getDescriptionFromReader(buildPromptText(commits, worklog), reader)
+	return entryProposal{Description: description}, description != ""
 }
 
 func calculateProjectSplits(entry TogglTimeEntry, commits []ProjectCommit) []ProjectSplit {
@@ -1286,46 +1315,10 @@ func stopCmd() *cobra.Command {
 				calendarStatus, calendarErr = loadWorkloadStatus()
 			}
 
-			var projectCommits []ProjectCommit
-			if len(cfg.Projects) > 0 {
-				projectCommits = collectProjectCommits(entry)
-			}
 			worklog := readWorklog()
-			logf("stop: local project commits=%d worklog=%d bytes", len(projectCommits), len(worklog))
-
-			if len(cfg.Projects) > 0 {
-				combined := dedupeCommits(projectCommits)
-				mappedCommits := filterMappedCommits(combined)
-				splits := calculateProjectSplits(entry, mappedCommits)
-				logf("stop: combined=%d mapped=%d splits=%d", len(combined), len(mappedCommits), len(splits))
-				if len(splits) > 0 {
-					var ok bool
-					splits, ok = describeProjectSplits(splits, mappedCommits)
-					if !ok {
-						os.Remove(worklogPath())
-						fmt.Println("Stopped tracking. No summary saved.")
-						if cfg.Calendar.Enabled() {
-							printCalendarResult(calendarStatus, calendarErr)
-						}
-						return nil
-					}
-					appliedSplits, err := applyProjectSplits(entry, splits, "")
-					if err != nil {
-						return err
-					}
-					os.Remove(worklogPath())
-					printProjectSplitSummary(appliedSplits)
-					if cfg.Calendar.Enabled() {
-						printCalendarResult(calendarStatus, calendarErr)
-					}
-					return nil
-				}
-			}
-
-			commits := collectCommits(entry)
-			promptText := buildPromptText(commits, worklog)
-			description := getDescription(promptText)
-			if description == "" {
+			logf("stop: worklog=%d bytes", len(worklog))
+			proposal, ok := proposeEntryDescription(entry, worklog, bufio.NewReader(os.Stdin))
+			if !ok {
 				os.Remove(worklogPath())
 				fmt.Println("Stopped tracking. No summary saved.")
 				if cfg.Calendar.Enabled() {
@@ -1334,13 +1327,17 @@ func stopCmd() *cobra.Command {
 				return nil
 			}
 
-			if err := updateEntryDescription(entry, description); err != nil {
+			appliedSplits, err := applyProjectSplits(entry, proposal.Splits, proposal.Description)
+			if err != nil {
 				return err
 			}
-
 			os.Remove(worklogPath())
 
-			printEntrySummary(entry)
+			if len(appliedSplits) > 0 {
+				printProjectSplitSummary(appliedSplits)
+			} else {
+				printEntrySummary(entry)
+			}
 			if cfg.Calendar.Enabled() {
 				printCalendarResult(calendarStatus, calendarErr)
 			}
