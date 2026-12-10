@@ -884,8 +884,14 @@ func TestFillEmptyDescriptionsConfirmsUpdatesAndReportsCounts(t *testing.T) {
 	if got := updated[0].Description; got != "Manual one" {
 		t.Fatalf("updated description = %q, want Manual one", got)
 	}
+	header := "Entry 1 (2026-06-01T09:00:00Z - 2026-06-01T10:00:00Z, project 10)"
+	headerAt := strings.Index(output, header)
+	promptAt := strings.Index(output, "No commits or work log entries found.")
+	if headerAt < 0 || promptAt < 0 || headerAt > promptAt {
+		t.Fatalf("entry header must come before the manual prompt: %q", output)
+	}
 	for _, want := range []string{
-		"Entry 1 (2026-06-01T09:00:00Z - 2026-06-01T10:00:00Z)",
+		"Entry 5 (2026-06-01T09:00:00Z - 2026-06-01T10:00:00Z, project 10)",
 		"Proposed description: Manual one",
 		"Skipped entry 5.",
 		"Scanned entries: 5",
@@ -1294,5 +1300,75 @@ func TestCollectCommitsScansProjectRepositoriesToo(t *testing.T) {
 	commits = collectCommits(entry)
 	if len(commits) != 1 || !strings.Contains(commits[0], "Agent change for the user") {
 		t.Fatalf("collectCommits without legacy repositories = %q, want the project repository", commits)
+	}
+}
+
+func TestFillEmptyDescriptionsUsesProjectCommitsAndSplits(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	missing := t.TempDir() + "/gone"
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Repositories = []string{missing}
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		if !strings.Contains(stdin, "Agent change for the user") {
+			t.Fatalf("prompt missing the co-authored commit: %q", stdin)
+		}
+		return "Shipped the agent change", nil
+	})
+	entries := []TogglTimeEntry{
+		{ID: 1, Workspace: 123, Start: start, Stop: start.Add(time.Hour)},
+		{ID: 2, Workspace: 123, Start: start.Add(2 * time.Hour), Stop: start.Add(3 * time.Hour)},
+	}
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode(entries)
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			var entry TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&entry)
+			saved = append(saved, entry)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	cmd := fillEmptyDescriptionsCmd()
+	cmd.SetArgs([]string{"--start", "2026-12-08T00:00:00Z", "--end", "2026-12-09T00:00:00Z"})
+	var output string
+	stderr := captureStderr(t, func() {
+		var err error
+		output, err = captureStdoutWithStdin("y\n\n", func() error { return cmd.Execute() })
+		if err != nil {
+			t.Fatalf("fill-empty-descriptions returned error: %v", err)
+		}
+	})
+
+	if len(saved) != 1 || saved[0].Description != "Shipped the agent change" || saved[0].Project != 42 {
+		t.Fatalf("saved = %+v, want entry 1 with the summary and project 42", saved)
+	}
+	for _, want := range []string{
+		"Entry 1 (2026-12-08T09:45:00Z - 2026-12-08T10:45:00Z, no project)",
+		"- web (project 42) | 2026-12-08T09:45:00Z -> 2026-12-08T10:45:00Z | Shipped the agent change",
+		"Entry 2 (2026-12-08T11:45:00Z - 2026-12-08T12:45:00Z, no project)",
+		"Skipped entry 2.",
+		"Updated entries: 1",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q: %q", want, output)
+		}
+	}
+	if got := strings.Count(stderr, "Warning: skipping gone"); got != 1 {
+		t.Fatalf("missing-repository warning printed %d times, want 1: %q", got, stderr)
 	}
 }

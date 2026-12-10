@@ -1136,6 +1136,26 @@ func confirmBackfillDescription(reader *bufio.Reader) bool {
 	return answer == "y" || answer == "yes"
 }
 
+// entryHeader names an existing entry before the CLI asks anything about it.
+func entryHeader(entry TogglTimeEntry) string {
+	project := "no project"
+	if entry.Project != 0 {
+		project = fmt.Sprintf("project %d", entry.Project)
+	}
+	return fmt.Sprintf("Entry %d (%s - %s, %s)", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339), project)
+}
+
+func printEntryProposal(proposal entryProposal) {
+	if len(proposal.Splits) == 0 {
+		fmt.Printf("Proposed description: %s\n", proposal.Description)
+		return
+	}
+	fmt.Println("Proposed split:")
+	for _, split := range proposal.Splits {
+		fmt.Printf("- %s (project %d) | %s -> %s | %s\n", split.ProjectName, split.ProjectID, split.Start.Format(time.RFC3339), split.Stop.Format(time.RFC3339), split.Description)
+	}
+}
+
 func fillEmptyDescriptionsCmd() *cobra.Command {
 	var startDate, endDate string
 	cmd := &cobra.Command{
@@ -1180,24 +1200,22 @@ func fillEmptyDescriptionsCmd() *cobra.Command {
 					continue
 				}
 
-				commits := collectCommits(entry)
-				promptText := buildPromptText(commits, "")
-				description := getDescriptionFromReader(promptText, reader)
-				if description == "" {
+				fmt.Println(entryHeader(entry))
+				proposal, ok := proposeEntryDescription(entry, "", reader)
+				if !ok {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
 					skipped++
 					continue
 				}
 
 				proposed++
-				fmt.Printf("Entry %d (%s - %s)\n", entry.ID, entry.Start.Format(time.RFC3339), entry.Stop.Format(time.RFC3339))
-				fmt.Printf("Proposed description: %s\n", description)
+				printEntryProposal(proposal)
 				if !confirmBackfillDescription(reader) {
 					skipped++
 					continue
 				}
 
-				if err := updateEntryDescription(entry, description); err != nil {
+				if _, err := applyProjectSplits(entry, proposal.Splits, proposal.Description); err != nil {
 					return err
 				}
 				updated++
