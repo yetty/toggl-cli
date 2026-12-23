@@ -1133,6 +1133,33 @@ func TestCollectCommitsMatchesAuthorOrCoAuthorTrailer(t *testing.T) {
 	}
 }
 
+func TestUserCommitsIgnoresConfiguredGrepPatternType(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+
+	start := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	// Under extended or perl regexps, \( and \| in the BRE patterns become
+	// literals, so neither query would match without --basic-regexp.
+	gitFixture(t, repo, "config", "grep.patternType", "extended")
+	cfg = Config{}
+	cfg.Git.User = `Jane Doe\|jane@example.com`
+	entry := TogglTimeEntry{ID: 1, Start: start, Stop: start.Add(time.Hour)}
+
+	commits, err := userCommits(repo, entry)
+	if err != nil {
+		t.Fatalf("userCommits returned error: %v", err)
+	}
+	var subjects []string
+	for _, commit := range commits {
+		subjects = append(subjects, commit.Subject)
+	}
+	want := []string{"Agent change for the user", "Hand-written change"}
+	if strings.Join(subjects, "|") != strings.Join(want, "|") {
+		t.Fatalf("userCommits subjects = %q, want %q", subjects, want)
+	}
+}
+
 func TestCollectProjectCommitsMatchesAuthorOrCoAuthorTrailer(t *testing.T) {
 	oldCfg := cfg
 	defer func() { cfg = oldCfg }()

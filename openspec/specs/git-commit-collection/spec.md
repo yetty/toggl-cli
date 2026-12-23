@@ -4,7 +4,7 @@
 Describe how the CLI finds the user's git commits in configured repositories for a time entry's window.
 ## Requirements
 ### Requirement: Match the user as author or co-author
-The CLI SHALL treat a commit as the user's when `git.user` matches its author or a `Co-authored-by:` trailer in its message. `git.user` is a git basic regular expression, as accepted by `git log --author`.
+The CLI SHALL treat a commit as the user's when `git.user` matches its author or a `Co-authored-by:` trailer in its message. `git.user` is a git basic regular expression, as accepted by `git log --author`. The CLI passes `--basic-regexp`, so a `grep.patternType` setting in the user's gitconfig does not change how `git.user` is read.
 
 #### Scenario: Commit authored by the user
 - **WHEN** a commit in the entry window has an author name or email matching `git.user`

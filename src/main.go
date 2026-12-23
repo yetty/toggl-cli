@@ -660,8 +660,11 @@ func coAuthorGrepPattern(user string) string {
 // configured git user authored or co-authored through a Co-authored-by
 // trailer. git combines --author and --grep with AND, so it runs one query for
 // each and merges the results by hash. Commits are ordered newest first.
+// --basic-regexp keeps both patterns basic even when the user's gitconfig sets
+// grep.patternType to extended or perl.
 func userCommits(repo string, entry TogglTimeEntry) ([]gitCommit, error) {
 	base := append(gitLogBaseArgs(repo),
+		"--basic-regexp",
 		fmt.Sprintf("--since=%s", entry.Start.Format(time.RFC3339)),
 		fmt.Sprintf("--until=%s", entry.Stop.Format(time.RFC3339)),
 		"--pretty=format:%H%x09%cI%x09%s",
