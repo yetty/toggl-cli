@@ -1422,6 +1422,8 @@ func TestRepairSummariesUsesProjectCommitsAndSplits(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Entry 1 (2026-12-08T09:45:00Z - 2026-12-08T10:45:00Z, no project)",
+		"Repaired entry 1. Split into:",
+		"- entry 1 | web (project 42) | 2026-12-08T09:45:00Z -> 2026-12-08T10:45:00Z | 1h0m0s",
 		"Repaired 1 entries.",
 	} {
 		if !strings.Contains(output, want) {

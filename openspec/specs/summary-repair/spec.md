@@ -38,6 +38,11 @@ For each repairable entry, the CLI SHALL print the entry header `Entry <id> (<st
 #### Scenario: Commits map to configured projects
 - **WHEN** the user's commits in the entry window come from repositories under `projects.<name>.repositories` with a project ID
 - **THEN** the CLI splits the entry by project the way `toggl stop` does and saves one generated description per split
+- **AND** the CLI prints `Repaired entry <id>. Split into:` followed by one line per written entry: `- entry <entry id> | <project name> (project <project id>) | <start> -> <stop> | <duration>`
+
+#### Scenario: Entry is repaired without a split
+- **WHEN** a repairable entry's description is saved without a project split
+- **THEN** the CLI prints `Repaired entry <id>.`
 
 #### Scenario: Repair summary is generated
 - **WHEN** no collected commit maps to a configured project, commits exist in any configured repository, and Claude returns a non-empty summary

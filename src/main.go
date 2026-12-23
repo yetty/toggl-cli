@@ -1096,10 +1096,15 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 
 func printProjectSplitSummary(splits []ProjectSplit) {
 	fmt.Println("Stopped tracking. Split into:")
+	printAppliedSplits(splits)
+	fmt.Println("Summary saved.")
+}
+
+// printAppliedSplits lists the Toggl entries that applyProjectSplits wrote.
+func printAppliedSplits(splits []ProjectSplit) {
 	for _, split := range splits {
 		fmt.Printf("- entry %d | %s (project %d) | %s -> %s | %s\n", split.EntryID, split.ProjectName, split.ProjectID, split.Start.Format(time.RFC3339), split.Stop.Format(time.RFC3339), split.Duration)
 	}
-	fmt.Println("Summary saved.")
 }
 
 func printEntrySummary(entry TogglTimeEntry) {
@@ -1443,8 +1448,15 @@ func repairSummariesCmd() *cobra.Command {
 					continue
 				}
 
-				if _, err := applyProjectSplits(entry, proposal.Splits, proposal.Description); err != nil {
+				applied, err := applyProjectSplits(entry, proposal.Splits, proposal.Description)
+				if err != nil {
 					return err
+				}
+				if len(applied) > 0 {
+					fmt.Printf("Repaired entry %d. Split into:\n", entry.ID)
+					printAppliedSplits(applied)
+				} else {
+					fmt.Printf("Repaired entry %d.\n", entry.ID)
 				}
 				repaired++
 			}
