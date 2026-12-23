@@ -241,12 +241,35 @@ func togglRequestChecked(method, path string, body io.Reader) ([]byte, error) {
 			detail = detail[:300]
 		}
 		logf("toggl %s %s -> %s %s", method, path, resp.Status, detail)
-		if detail == "" {
-			return nil, fmt.Errorf("Toggl API error: %s", resp.Status)
-		}
-		return nil, fmt.Errorf("Toggl API error: %s: %s", resp.Status, detail)
+		return nil, &togglAPIError{StatusCode: resp.StatusCode, Status: resp.Status, Detail: detail}
 	}
 	return data, nil
+}
+
+// togglAPIError is a non-2xx response from the Toggl API.
+type togglAPIError struct {
+	StatusCode int
+	Status     string
+	Detail     string
+}
+
+func (e *togglAPIError) Error() string {
+	if e.Detail == "" {
+		return fmt.Sprintf("Toggl API error: %s", e.Status)
+	}
+	return fmt.Sprintf("Toggl API error: %s: %s", e.Status, e.Detail)
+}
+
+// togglMayHaveApplied reports whether a failed write may still have been
+// stored by Toggl: only a 4xx response says for sure that Toggl rejected it.
+// Timeouts, connection resets, 5xx responses and unreadable replies can all
+// follow a write that Toggl applied.
+func togglMayHaveApplied(err error) bool {
+	var apiErr *togglAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode < 400 || apiErr.StatusCode >= 500
+	}
+	return true
 }
 
 // runClaude executes the Claude Code CLI with args, feeding stdin, and
@@ -1084,6 +1107,11 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 		entryID, err := createTimeEntry(splits[i], splitDescription, workspaceID)
 		if err != nil {
 			logf("split[%d] create failed project=%s(%d) start=%s stop=%s duration=%s: %v", i, splits[i].ProjectName, splits[i].ProjectID, splits[i].Start.Format(time.RFC3339Nano), splits[i].Stop.Format(time.RFC3339Nano), splits[i].Duration, err)
+			if togglMayHaveApplied(err) {
+				// The entry ID is unknown, so it cannot be rolled back, and a
+				// rerun would create it again.
+				fmt.Fprintf(os.Stderr, "Warning: Toggl may have stored split entry for project %s (%d) %s - %s %q despite the error; check Toggl for an extra entry before rerunning\n", splits[i].ProjectName, splits[i].ProjectID, splits[i].Start.Truncate(time.Second).Format(time.RFC3339), splits[i].Stop.Truncate(time.Second).Format(time.RFC3339), splitDescription)
+			}
 			deleteCreatedEntries(workspaceID, created)
 			return nil, fmt.Errorf("split creation failed for project %s (%d): %w", splits[i].ProjectName, splits[i].ProjectID, err)
 		}

@@ -1804,6 +1804,89 @@ func TestApplyProjectSplitsWarnsWhenRollbackDeleteFails(t *testing.T) {
 	}
 }
 
+// failSecondSplitCreate serves a split run whose second create fails with
+// fail; the first create returns entry 101 and its rollback delete succeeds.
+func failSecondSplitCreate(t *testing.T, fail func(w http.ResponseWriter)) *httptest.Server {
+	t.Helper()
+	posts := 0
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			posts++
+			if posts == 2 {
+				fail(w)
+				return
+			}
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 101})
+		case r.Method == "DELETE" && r.URL.Path == "/api/workspaces/123/time_entries/101":
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+}
+
+func TestApplyProjectSplitsHintsAtExtraEntryWhenCreateOutcomeIsUnknown(t *testing.T) {
+	cases := map[string]func(w http.ResponseWriter){
+		"server error": func(w http.ResponseWriter) { http.Error(w, "boom", http.StatusBadGateway) },
+		"connection reset": func(w http.ResponseWriter) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			conn.Close()
+		},
+	}
+	for name, fail := range cases {
+		t.Run(name, func(t *testing.T) {
+			oldCfg, oldTogglBase := cfg, togglBaseURL
+			defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+			cfg = Config{}
+
+			start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+			server := failSecondSplitCreate(t, fail)
+			defer server.Close()
+			togglBaseURL = server.URL + "/api/"
+
+			entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+			stderr := captureStderr(t, func() {
+				if _, err := applyProjectSplits(entry, twoProjectSplits(start), ""); err == nil {
+					t.Error("applyProjectSplits returned nil error, want create failure")
+				}
+			})
+			for _, want := range []string{"ops (44)", "2026-12-08T11:00:00Z", "2026-12-08T12:00:00Z", `"Ops work"`, "check Toggl for an extra entry"} {
+				if !strings.Contains(stderr, want) {
+					t.Fatalf("stderr = %q, want it to contain %q", stderr, want)
+				}
+			}
+		})
+	}
+}
+
+func TestApplyProjectSplitsGivesNoExtraEntryHintWhenTogglRejectsCreate(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	server := failSecondSplitCreate(t, func(w http.ResponseWriter) {
+		http.Error(w, "Stop and duration mismatch", http.StatusBadRequest)
+	})
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	stderr := captureStderr(t, func() {
+		if _, err := applyProjectSplits(entry, twoProjectSplits(start), ""); err == nil {
+			t.Error("applyProjectSplits returned nil error, want create failure")
+		}
+	})
+	if strings.Contains(stderr, "extra entry") {
+		t.Fatalf("stderr = %q, want no extra-entry hint for a rejected create", stderr)
+	}
+}
+
 // subSecondSplits mirrors toggl stop: the entry stop comes from nowFunc() and
 // carries nanoseconds, while Toggl stores and returns whole seconds.
 func subSecondSplits(start time.Time) (TogglTimeEntry, []ProjectSplit) {
