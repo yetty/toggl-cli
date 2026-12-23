@@ -1093,6 +1093,7 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 	}
 
 	first := splits[0]
+	original := entry
 	entry.Project = first.ProjectID
 	entry.Start = first.Start
 	entry.Stop = first.Stop
@@ -1103,12 +1104,40 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 	entry.Description = firstDescription
 	if err := updateEntryDescription(entry, firstDescription); err != nil {
 		logf("split update failed entry=%d project=%s(%d): %v", entry.ID, first.ProjectName, first.ProjectID, err)
-		deleteCreatedEntries(workspaceID, created)
+		// The client can see an error for an update Toggl applied (a timeout
+		// or reset after the write). Deleting the other splits then would lose
+		// their time, so roll back only when the original still has its old
+		// time range.
+		switch unchanged, checkErr := entryKeepsTimeRange(original); {
+		case checkErr != nil:
+			logf("split update check failed entry=%d: %v", entry.ID, checkErr)
+			fmt.Fprintf(os.Stderr, "Warning: could not check entry %d after a failed update; kept split entries %v, check them in Toggl: %v\n", entry.ID, created, checkErr)
+		case unchanged:
+			deleteCreatedEntries(workspaceID, created)
+		default:
+			logf("split update applied despite error entry=%d", entry.ID)
+			splits[0].EntryID = entry.ID
+			return splits, nil
+		}
 		return nil, fmt.Errorf("original split update failed for project %s (%d): %w", first.ProjectName, first.ProjectID, err)
 	}
 	splits[0].EntryID = entry.ID
 	logf("split[0] updated entry=%d project=%s(%d) start=%s stop=%s", entry.ID, first.ProjectName, first.ProjectID, first.Start.Format(time.RFC3339), first.Stop.Format(time.RFC3339))
 	return splits, nil
+}
+
+// entryKeepsTimeRange reports whether the stored Toggl entry still has the
+// start and stop of original.
+func entryKeepsTimeRange(original TogglTimeEntry) (bool, error) {
+	data, err := togglRequestChecked("GET", fmt.Sprintf("me/time_entries/%d", original.ID), nil)
+	if err != nil {
+		return false, err
+	}
+	var stored TogglTimeEntry
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return false, err
+	}
+	return stored.Start.Equal(original.Start) && stored.Stop.Equal(original.Stop), nil
 }
 
 // deleteCreatedEntries removes split entries created before a later step
