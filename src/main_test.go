@@ -1696,7 +1696,8 @@ func TestApplyProjectSplitsKeepsCreatedEntriesWhenFailedUpdateWasApplied(t *test
 	cfg = Config{}
 
 	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
-	stored := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	entry, splits := subSecondSplits(start)
+	stored := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: entry.Stop.Truncate(time.Second)}
 	var deleted []string
 	nextID := 100
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1708,6 +1709,7 @@ func TestApplyProjectSplitsKeepsCreatedEntriesWhenFailedUpdateWasApplied(t *test
 			// Toggl applies the update, but the connection drops before the
 			// client reads the response.
 			json.NewDecoder(r.Body).Decode(&stored)
+			stored.Start, stored.Stop = stored.Start.Truncate(time.Second), stored.Stop.Truncate(time.Second)
 			conn, _, _ := w.(http.Hijacker).Hijack()
 			conn.Close()
 		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries/1":
@@ -1722,8 +1724,7 @@ func TestApplyProjectSplitsKeepsCreatedEntriesWhenFailedUpdateWasApplied(t *test
 	defer server.Close()
 	togglBaseURL = server.URL + "/api/"
 
-	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
-	applied, err := applyProjectSplits(entry, twoProjectSplits(start), "")
+	applied, err := applyProjectSplits(entry, splits, "")
 	if err != nil {
 		t.Fatalf("applyProjectSplits returned error %v, want success because Toggl applied the update", err)
 	}
@@ -1756,9 +1757,9 @@ func TestApplyProjectSplitsKeepsCreatedEntriesWhenUpdateCheckFails(t *testing.T)
 	defer server.Close()
 	togglBaseURL = server.URL + "/api/"
 
-	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	entry, splits := subSecondSplits(start)
 	stderr := captureStderr(t, func() {
-		if _, err := applyProjectSplits(entry, twoProjectSplits(start), ""); err == nil {
+		if _, err := applyProjectSplits(entry, splits, ""); err == nil {
 			t.Error("applyProjectSplits returned nil error, want original update failure")
 		}
 	})
@@ -1800,5 +1801,95 @@ func TestApplyProjectSplitsWarnsWhenRollbackDeleteFails(t *testing.T) {
 	})
 	if !strings.Contains(stderr, "could not delete split entry 101") {
 		t.Fatalf("stderr = %q, want a warning naming entry 101", stderr)
+	}
+}
+
+// subSecondSplits mirrors toggl stop: the entry stop comes from nowFunc() and
+// carries nanoseconds, while Toggl stores and returns whole seconds.
+func subSecondSplits(start time.Time) (TogglTimeEntry, []ProjectSplit) {
+	stop := start.Add(3*time.Hour + 123456789*time.Nanosecond)
+	splits := twoProjectSplits(start)
+	splits[2].Stop = stop
+	splits[2].Duration = stop.Sub(splits[2].Start)
+	return TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: stop}, splits
+}
+
+func TestApplyProjectSplitsRollsBackSubSecondEntryWhenUpdateFails(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	entry, splits := subSecondSplits(start)
+	var deleted []string
+	nextID := 100
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			nextID++
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: nextID})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries/1":
+			// Unchanged, in the whole seconds Toggl stores.
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 1, Workspace: 123, Start: entry.Start, Stop: entry.Stop.Truncate(time.Second)})
+		case r.Method == "DELETE":
+			deleted = append(deleted, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	if _, err := applyProjectSplits(entry, splits, ""); err == nil {
+		t.Fatal("applyProjectSplits returned nil error, want the failed update reported")
+	}
+	want := []string{"/api/workspaces/123/time_entries/101", "/api/workspaces/123/time_entries/102"}
+	if strings.Join(deleted, " ") != strings.Join(want, " ") {
+		t.Fatalf("deleted = %q, want %q", deleted, want)
+	}
+}
+
+func TestApplyProjectSplitsKeepsCreatedEntriesWhenEntryChangedUnexpectedly(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	entry, splits := subSecondSplits(start)
+	var deleted []string
+	nextID := 100
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			nextID++
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: nextID})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries/1":
+			// Neither the old nor the new range: someone else edited it.
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(30 * time.Minute)})
+		case r.Method == "DELETE":
+			deleted = append(deleted, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	stderr := captureStderr(t, func() {
+		if _, err := applyProjectSplits(entry, splits, ""); err == nil {
+			t.Error("applyProjectSplits returned nil error, want the failed update reported")
+		}
+	})
+	if len(deleted) != 0 {
+		t.Fatalf("deleted = %q, want the split entries kept", deleted)
+	}
+	if !strings.Contains(stderr, "entry 1 changed unexpectedly") || !strings.Contains(stderr, "kept split entries [101 102]") {
+		t.Fatalf("stderr = %q, want a warning naming the kept entries", stderr)
 	}
 }

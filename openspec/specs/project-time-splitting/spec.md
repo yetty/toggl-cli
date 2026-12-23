@@ -72,13 +72,17 @@ The CLI SHALL apply later splits by creating stopped Toggl entries first, and SH
 
 #### Scenario: Original split update fails
 - **WHEN** every later split was created but the original entry update fails
-- **THEN** the CLI reads the original entry back from Toggl
+- **THEN** the CLI reads the original entry back from Toggl and compares start and stop at whole seconds, the precision Toggl stores
 - **THEN** if it still has its old start and stop, the command returns an error and the CLI deletes the split entries it created in this run
 - **THEN** the worklog remains available
 
 #### Scenario: Failed update was applied by Toggl
-- **WHEN** the original entry update reports an error but the entry read back from Toggl no longer has its old start and stop
+- **WHEN** the original entry update reports an error but the entry read back from Toggl has the first split's start and stop, and that range differs from the old one
 - **THEN** the CLI keeps the created split entries and treats the split as applied
+
+#### Scenario: Original entry changed unexpectedly
+- **WHEN** the original entry update fails and the entry read back has neither its old nor the first split's time range
+- **THEN** the command returns an error, keeps the created split entries, and prints a warning on stderr naming them so the user can check them in Toggl
 
 #### Scenario: Original entry cannot be read back
 - **WHEN** the original entry update fails and reading the entry back also fails

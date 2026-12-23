@@ -1106,18 +1106,22 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 		logf("split update failed entry=%d project=%s(%d): %v", entry.ID, first.ProjectName, first.ProjectID, err)
 		// The client can see an error for an update Toggl applied (a timeout
 		// or reset after the write). Deleting the other splits then would lose
-		// their time, so roll back only when the original still has its old
-		// time range.
-		switch unchanged, checkErr := entryKeepsTimeRange(original); {
+		// their time, so read the entry back: roll back when it still has its
+		// old time range, keep the splits when it has the new one.
+		stored, checkErr := fetchTimeEntry(entry.ID)
+		switch {
 		case checkErr != nil:
 			logf("split update check failed entry=%d: %v", entry.ID, checkErr)
 			fmt.Fprintf(os.Stderr, "Warning: could not check entry %d after a failed update; kept split entries %v, check them in Toggl: %v\n", entry.ID, created, checkErr)
-		case unchanged:
-			deleteCreatedEntries(workspaceID, created)
-		default:
+		case sameTimeRange(stored, entry) && !sameTimeRange(entry, original):
 			logf("split update applied despite error entry=%d", entry.ID)
 			splits[0].EntryID = entry.ID
 			return splits, nil
+		case sameTimeRange(stored, original):
+			deleteCreatedEntries(workspaceID, created)
+		default:
+			logf("split update check found unexpected range entry=%d start=%s stop=%s", entry.ID, stored.Start.Format(time.RFC3339), stored.Stop.Format(time.RFC3339))
+			fmt.Fprintf(os.Stderr, "Warning: entry %d changed unexpectedly after a failed update; kept split entries %v, check them in Toggl\n", entry.ID, created)
 		}
 		return nil, fmt.Errorf("original split update failed for project %s (%d): %w", first.ProjectName, first.ProjectID, err)
 	}
@@ -1126,18 +1130,24 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 	return splits, nil
 }
 
-// entryKeepsTimeRange reports whether the stored Toggl entry still has the
-// start and stop of original.
-func entryKeepsTimeRange(original TogglTimeEntry) (bool, error) {
-	data, err := togglRequestChecked("GET", fmt.Sprintf("me/time_entries/%d", original.ID), nil)
+// fetchTimeEntry reads one time entry back from Toggl.
+func fetchTimeEntry(id int) (TogglTimeEntry, error) {
+	data, err := togglRequestChecked("GET", fmt.Sprintf("me/time_entries/%d", id), nil)
 	if err != nil {
-		return false, err
+		return TogglTimeEntry{}, err
 	}
 	var stored TogglTimeEntry
 	if err := json.Unmarshal(data, &stored); err != nil {
-		return false, err
+		return TogglTimeEntry{}, err
 	}
-	return stored.Start.Equal(original.Start) && stored.Stop.Equal(original.Stop), nil
+	return stored, nil
+}
+
+// sameTimeRange compares start and stop at whole seconds, the precision Toggl
+// stores, so a stop taken from nowFunc() matches what Toggl returns.
+func sameTimeRange(a, b TogglTimeEntry) bool {
+	return a.Start.Truncate(time.Second).Equal(b.Start.Truncate(time.Second)) &&
+		a.Stop.Truncate(time.Second).Equal(b.Stop.Truncate(time.Second))
 }
 
 // deleteCreatedEntries removes split entries created before a later step
