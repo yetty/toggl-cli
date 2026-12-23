@@ -914,6 +914,12 @@ func proposeEntryDescription(entry TogglTimeEntry, worklog string, reader *bufio
 		}
 	}
 
+	return proposeSingleDescription(entry, worklog, reader)
+}
+
+// proposeSingleDescription proposes one description for the whole entry from
+// the commits in every configured repository, without splitting it by project.
+func proposeSingleDescription(entry TogglTimeEntry, worklog string, reader *bufio.Reader) (entryProposal, bool) {
 	commits := collectCommits(entry)
 	description := getDescriptionFromReader(buildPromptText(commits, worklog), reader)
 	return entryProposal{Description: description}, description != ""
@@ -1465,7 +1471,13 @@ func repairSummariesCmd() *cobra.Command {
 				}
 
 				fmt.Println(entryHeader(entry))
-				proposal, ok := proposeEntryDescription(entry, "", reader)
+				// An entry that already has a project may have been set by
+				// hand: only replace its description, never move or split it.
+				propose := proposeEntryDescription
+				if entry.Project != 0 {
+					propose = proposeSingleDescription
+				}
+				proposal, ok := propose(entry, "", reader)
 				if !ok {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
 					continue

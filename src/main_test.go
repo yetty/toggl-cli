@@ -1583,3 +1583,107 @@ func TestApplyProjectSplitsDeletesCreatedEntriesWhenOriginalUpdateFails(t *testi
 		t.Fatalf("deleted = %q, want %q", deleted, want)
 	}
 }
+
+func TestRepairSummariesKeepsProjectOfEntryThatHasOne(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	repo := newCoAuthorFixtureRepo(t, start)
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "jane@example.com" // matches only the trailer
+	cfg.Projects = map[string]ProjectConfig{"web": {ProjectID: 42, Repositories: []string{repo}}}
+
+	stubClaude(t, func(_ string, _ []string, stdin string) (string, error) {
+		if !strings.Contains(stdin, "Agent change for the user") {
+			t.Fatalf("prompt missing the co-authored commit: %q", stdin)
+		}
+		return "Shipped the agent change", nil
+	})
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Project: 7, Start: start, Stop: start.Add(time.Hour), Description: badSummaryText}
+	var saved []TogglTimeEntry
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode([]TogglTimeEntry{entry})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			var got TogglTimeEntry
+			json.NewDecoder(r.Body).Decode(&got)
+			saved = append(saved, got)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	cmd := repairSummariesCmd()
+	cmd.SetArgs([]string{"--start", "2026-12-08T00:00:00Z", "--end", "2026-12-09T00:00:00Z"})
+	output, err := captureStdout(func() error { return cmd.Execute() })
+	if err != nil {
+		t.Fatalf("repair-summaries returned error: %v", err)
+	}
+	if len(saved) != 1 {
+		t.Fatalf("saved = %+v, want one update of entry 1", saved)
+	}
+	got := saved[0]
+	if got.Description != "Shipped the agent change" || got.Project != 7 || !got.Start.Equal(entry.Start) || !got.Stop.Equal(entry.Stop) {
+		t.Fatalf("saved entry = %+v, want new description with project 7 and the original time range", got)
+	}
+	for _, want := range []string{"Entry 1 (2026-12-08T09:45:00Z - 2026-12-08T10:45:00Z, project 7)", "Repaired entry 1.\n", "Repaired 1 entries."} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q: %q", want, output)
+		}
+	}
+	if strings.Contains(output, "Split into") {
+		t.Fatalf("entry with a project was split: %q", output)
+	}
+}
+
+func TestRepairSummariesLeavesOriginalWhenSplitCreateFails(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+
+	start := time.Date(2026, 12, 8, 9, 45, 0, 0, time.UTC)
+	webRepo := newCoAuthorFixtureRepo(t, start)
+	apiRepo := t.TempDir()
+	gitFixture(t, apiRepo, "init", "-q")
+	commitFixture(t, apiRepo, "Jane Doe", start.Add(50*time.Minute), "API change")
+	cfg = Config{}
+	cfg.Toggl.WorkspaceID = 123
+	cfg.Git.User = "Jane Doe"
+	cfg.Projects = map[string]ProjectConfig{
+		"web": {ProjectID: 42, Repositories: []string{webRepo}},
+		"api": {ProjectID: 43, Repositories: []string{apiRepo}},
+	}
+	stubClaude(t, func(_ string, _ []string, _ string) (string, error) { return "Work", nil })
+
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(time.Hour), Description: badSummaryText}
+	var writes []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/me/time_entries":
+			json.NewEncoder(w).Encode([]TogglTimeEntry{entry})
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			writes = append(writes, r.Method+" "+r.URL.Path)
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			writes = append(writes, r.Method+" "+r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	cmd := repairSummariesCmd()
+	cmd.SetArgs([]string{"--start", "2026-12-08T00:00:00Z", "--end", "2026-12-09T00:00:00Z"})
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	if _, err := captureStdout(func() error { return cmd.Execute() }); err == nil || !strings.Contains(err.Error(), "split creation failed for project api (43)") {
+		t.Fatalf("repair-summaries error = %v, want the api split creation failure", err)
+	}
+	if len(writes) != 1 || writes[0] != "POST /api/workspaces/123/time_entries" {
+		t.Fatalf("writes = %q, want only the failed create and no update of entry 1", writes)
+	}
+}
