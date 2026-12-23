@@ -1458,3 +1458,128 @@ func TestRepairSummariesUsesProjectCommitsAndSplits(t *testing.T) {
 		}
 	}
 }
+
+func twoProjectSplits(start time.Time) []ProjectSplit {
+	return []ProjectSplit{
+		{ProjectName: "web", ProjectID: 42, Description: "Web work", Start: start, Stop: start.Add(time.Hour), Duration: time.Hour},
+		{ProjectName: "api", ProjectID: 43, Description: "API work", Start: start.Add(time.Hour), Stop: start.Add(2 * time.Hour), Duration: time.Hour},
+		{ProjectName: "ops", ProjectID: 44, Description: "Ops work", Start: start.Add(2 * time.Hour), Stop: start.Add(3 * time.Hour), Duration: time.Hour},
+	}
+}
+
+func TestApplyProjectSplitsCreatesNewEntriesBeforeShorteningOriginal(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	var requests []string
+	nextID := 100
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			nextID++
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: nextID})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	applied, err := applyProjectSplits(entry, twoProjectSplits(start), "")
+	if err != nil {
+		t.Fatalf("applyProjectSplits returned error: %v", err)
+	}
+	want := []string{
+		"POST /api/workspaces/123/time_entries",
+		"POST /api/workspaces/123/time_entries",
+		"PUT /api/workspaces/123/time_entries/1",
+	}
+	if strings.Join(requests, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("requests = %q, want %q", requests, want)
+	}
+	if applied[0].EntryID != 1 || applied[1].EntryID != 101 || applied[2].EntryID != 102 {
+		t.Fatalf("applied entry IDs = %d, %d, %d; want 1, 101, 102", applied[0].EntryID, applied[1].EntryID, applied[2].EntryID)
+	}
+}
+
+func TestApplyProjectSplitsLeavesOriginalUnchangedWhenCreateFails(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	var requests []string
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			posts++
+			if posts == 2 {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 101})
+		case r.Method == "DELETE" && r.URL.Path == "/api/workspaces/123/time_entries/101":
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	if _, err := applyProjectSplits(entry, twoProjectSplits(start), ""); err == nil || !strings.Contains(err.Error(), "split creation failed for project ops (44)") {
+		t.Fatalf("applyProjectSplits error = %v, want ops split creation failure", err)
+	}
+	want := []string{
+		"POST /api/workspaces/123/time_entries",
+		"POST /api/workspaces/123/time_entries",
+		"DELETE /api/workspaces/123/time_entries/101",
+	}
+	if strings.Join(requests, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("requests = %q, want %q (original entry must not be updated)", requests, want)
+	}
+}
+
+func TestApplyProjectSplitsDeletesCreatedEntriesWhenOriginalUpdateFails(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	var deleted []string
+	nextID := 100
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			nextID++
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: nextID})
+		case r.Method == "PUT" && r.URL.Path == "/api/workspaces/123/time_entries/1":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case r.Method == "DELETE":
+			deleted = append(deleted, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	if _, err := applyProjectSplits(entry, twoProjectSplits(start), ""); err == nil {
+		t.Fatal("applyProjectSplits returned nil error, want original update failure")
+	}
+	want := []string{"/api/workspaces/123/time_entries/101", "/api/workspaces/123/time_entries/102"}
+	if strings.Join(deleted, " ") != strings.Join(want, " ") {
+		t.Fatalf("deleted = %q, want %q", deleted, want)
+	}
+}
