@@ -914,6 +914,12 @@ func proposeEntryDescription(entry TogglTimeEntry, worklog string, reader *bufio
 		}
 	}
 
+	return proposeSingleDescription(entry, worklog, reader)
+}
+
+// proposeSingleDescription proposes one description for the whole entry from
+// the commits in every configured repository, without splitting it by project.
+func proposeSingleDescription(entry TogglTimeEntry, worklog string, reader *bufio.Reader) (entryProposal, bool) {
 	commits := collectCommits(entry)
 	description := getDescriptionFromReader(buildPromptText(commits, worklog), reader)
 	return entryProposal{Description: description}, description != ""
@@ -1056,6 +1062,10 @@ func updateEntryDescription(entry TogglTimeEntry, description string) error {
 	return err
 }
 
+// applyProjectSplits writes splits to Toggl. It creates the entries for the
+// later splits first and only then shortens and relabels the original entry
+// with the first split, so a failed create leaves the original unchanged and a
+// rerun finds it again. Entries created before a failure are deleted again.
 func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description string) ([]ProjectSplit, error) {
 	if len(splits) == 0 {
 		return nil, updateEntryDescription(entry, description)
@@ -1065,7 +1075,25 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 		workspaceID = cfg.Toggl.WorkspaceID
 	}
 
+	var created []int
+	for i := 1; i < len(splits); i++ {
+		splitDescription := splits[i].Description
+		if splitDescription == "" {
+			splitDescription = description
+		}
+		entryID, err := createTimeEntry(splits[i], splitDescription, workspaceID)
+		if err != nil {
+			logf("split[%d] create failed project=%s(%d) start=%s stop=%s duration=%s: %v", i, splits[i].ProjectName, splits[i].ProjectID, splits[i].Start.Format(time.RFC3339Nano), splits[i].Stop.Format(time.RFC3339Nano), splits[i].Duration, err)
+			deleteCreatedEntries(workspaceID, created)
+			return nil, fmt.Errorf("split creation failed for project %s (%d): %w", splits[i].ProjectName, splits[i].ProjectID, err)
+		}
+		created = append(created, entryID)
+		splits[i].EntryID = entryID
+		logf("split[%d] created entry=%d project=%s(%d)", i, entryID, splits[i].ProjectName, splits[i].ProjectID)
+	}
+
 	first := splits[0]
+	original := entry
 	entry.Project = first.ProjectID
 	entry.Start = first.Start
 	entry.Stop = first.Stop
@@ -1075,26 +1103,63 @@ func applyProjectSplits(entry TogglTimeEntry, splits []ProjectSplit, description
 	}
 	entry.Description = firstDescription
 	if err := updateEntryDescription(entry, firstDescription); err != nil {
-		logf("stop: split update failed entry=%d project=%s(%d): %v", entry.ID, first.ProjectName, first.ProjectID, err)
+		logf("split update failed entry=%d project=%s(%d): %v", entry.ID, first.ProjectName, first.ProjectID, err)
+		// The client can see an error for an update Toggl applied (a timeout
+		// or reset after the write). Deleting the other splits then would lose
+		// their time, so read the entry back: roll back when it still has its
+		// old time range, keep the splits when it has the new one.
+		stored, checkErr := fetchTimeEntry(entry.ID)
+		switch {
+		case checkErr != nil:
+			logf("split update check failed entry=%d: %v", entry.ID, checkErr)
+			fmt.Fprintf(os.Stderr, "Warning: could not check entry %d after a failed update; kept split entries %v, check them in Toggl: %v\n", entry.ID, created, checkErr)
+		case sameTimeRange(stored, entry) && !sameTimeRange(entry, original):
+			logf("split update applied despite error entry=%d", entry.ID)
+			splits[0].EntryID = entry.ID
+			return splits, nil
+		case sameTimeRange(stored, original):
+			deleteCreatedEntries(workspaceID, created)
+		default:
+			logf("split update check found unexpected range entry=%d start=%s stop=%s", entry.ID, stored.Start.Format(time.RFC3339), stored.Stop.Format(time.RFC3339))
+			fmt.Fprintf(os.Stderr, "Warning: entry %d changed unexpectedly after a failed update; kept split entries %v, check them in Toggl\n", entry.ID, created)
+		}
 		return nil, fmt.Errorf("original split update failed for project %s (%d): %w", first.ProjectName, first.ProjectID, err)
 	}
 	splits[0].EntryID = entry.ID
-	logf("stop: split[0] updated entry=%d project=%s(%d) start=%s stop=%s", entry.ID, first.ProjectName, first.ProjectID, first.Start.Format(time.RFC3339), first.Stop.Format(time.RFC3339))
-
-	for i := 1; i < len(splits); i++ {
-		splitDescription := splits[i].Description
-		if splitDescription == "" {
-			splitDescription = description
-		}
-		entryID, err := createTimeEntry(splits[i], splitDescription, workspaceID)
-		if err != nil {
-			logf("stop: split[%d] create failed project=%s(%d) start=%s stop=%s duration=%s: %v", i, splits[i].ProjectName, splits[i].ProjectID, splits[i].Start.Format(time.RFC3339Nano), splits[i].Stop.Format(time.RFC3339Nano), splits[i].Duration, err)
-			return nil, fmt.Errorf("split creation failed for project %s (%d): %w", splits[i].ProjectName, splits[i].ProjectID, err)
-		}
-		splits[i].EntryID = entryID
-		logf("stop: split[%d] created entry=%d project=%s(%d)", i, entryID, splits[i].ProjectName, splits[i].ProjectID)
-	}
+	logf("split[0] updated entry=%d project=%s(%d) start=%s stop=%s", entry.ID, first.ProjectName, first.ProjectID, first.Start.Format(time.RFC3339), first.Stop.Format(time.RFC3339))
 	return splits, nil
+}
+
+// fetchTimeEntry reads one time entry back from Toggl.
+func fetchTimeEntry(id int) (TogglTimeEntry, error) {
+	data, err := togglRequestChecked("GET", fmt.Sprintf("me/time_entries/%d", id), nil)
+	if err != nil {
+		return TogglTimeEntry{}, err
+	}
+	var stored TogglTimeEntry
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return TogglTimeEntry{}, err
+	}
+	return stored, nil
+}
+
+// sameTimeRange compares start and stop at whole seconds, the precision Toggl
+// stores, so a stop taken from nowFunc() matches what Toggl returns.
+func sameTimeRange(a, b TogglTimeEntry) bool {
+	return a.Start.Truncate(time.Second).Equal(b.Start.Truncate(time.Second)) &&
+		a.Stop.Truncate(time.Second).Equal(b.Stop.Truncate(time.Second))
+}
+
+// deleteCreatedEntries removes split entries created before a later step
+// failed, so the original entry is the only record of that time again. A
+// failed delete is reported on stderr with the entry ID to remove by hand.
+func deleteCreatedEntries(workspaceID int, ids []int) {
+	for _, id := range ids {
+		if _, err := togglRequestChecked("DELETE", fmt.Sprintf("workspaces/%d/time_entries/%d", workspaceID, id), nil); err != nil {
+			logf("split rollback failed entry=%d: %v", id, err)
+			fmt.Fprintf(os.Stderr, "Warning: could not delete split entry %d after a failed split; delete it in Toggl: %v\n", id, err)
+		}
+	}
 }
 
 func printProjectSplitSummary(splits []ProjectSplit) {
@@ -1445,7 +1510,13 @@ func repairSummariesCmd() *cobra.Command {
 				}
 
 				fmt.Println(entryHeader(entry))
-				proposal, ok := proposeEntryDescription(entry, "", reader)
+				// An entry that already has a project may have been set by
+				// hand: only replace its description, never move or split it.
+				propose := proposeEntryDescription
+				if entry.Project != 0 {
+					propose = proposeSingleDescription
+				}
+				proposal, ok := propose(entry, "", reader)
 				if !ok {
 					fmt.Printf("Skipped entry %d.\n", entry.ID)
 					continue

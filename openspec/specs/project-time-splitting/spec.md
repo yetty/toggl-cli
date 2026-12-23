@@ -48,7 +48,7 @@ The CLI SHALL generate a description for each project split using only commits b
 - **THEN** the CLI removes the worklog and prints `Stopped tracking. No summary saved.` without applying split entries
 
 ### Requirement: Apply project splits to Toggl entries
-The CLI SHALL apply the first project split by updating the original stopped entry and SHALL apply later splits by creating stopped Toggl entries.
+The CLI SHALL apply later splits by creating stopped Toggl entries first, and SHALL apply the first project split by updating the original entry only after every later split was created, so a failure leaves the original entry unchanged.
 
 #### Scenario: Single project split exists
 - **WHEN** project splitting produces exactly one split
@@ -57,19 +57,37 @@ The CLI SHALL apply the first project split by updating the original stopped ent
 
 #### Scenario: Multiple project splits exist
 - **WHEN** project splitting produces more than one split
-- **THEN** the CLI updates the original entry with the first split
 - **THEN** the CLI creates one stopped Toggl time entry for each remaining split with `created_with: toggl-cli`, project ID, description, start, stop, and positive duration in seconds
+- **THEN** after all of them were created, the CLI updates the original entry with the first split
 
 #### Scenario: Split application succeeds
 - **WHEN** all split updates and creations succeed
 - **THEN** the CLI removes the worklog and prints `Stopped tracking. Split into:` followed by each split entry ID, project name, project ID, time range, duration, and `Summary saved.`
 
-#### Scenario: Original split update fails
-- **WHEN** the original entry update for the first split fails
-- **THEN** the command returns an error and does not create later split entries
-- **THEN** the worklog remains available
-
 #### Scenario: Later split creation fails
 - **WHEN** creation of a later split entry fails
-- **THEN** the command returns an error and the worklog remains available
+- **THEN** the command returns an error and does not update the original entry
+- **THEN** the CLI deletes the split entries it already created in this run
+- **THEN** the worklog remains available
 
+#### Scenario: Original split update fails
+- **WHEN** every later split was created but the original entry update fails
+- **THEN** the CLI reads the original entry back from Toggl and compares start and stop at whole seconds, the precision Toggl stores
+- **THEN** if it still has its old start and stop, the command returns an error and the CLI deletes the split entries it created in this run
+- **THEN** the worklog remains available
+
+#### Scenario: Failed update was applied by Toggl
+- **WHEN** the original entry update reports an error but the entry read back from Toggl has the first split's start and stop, and that range differs from the old one
+- **THEN** the CLI keeps the created split entries and treats the split as applied
+
+#### Scenario: Original entry changed unexpectedly
+- **WHEN** the original entry update fails and the entry read back has neither its old nor the first split's time range
+- **THEN** the command returns an error, keeps the created split entries, and prints a warning on stderr naming them so the user can check them in Toggl
+
+#### Scenario: Original entry cannot be read back
+- **WHEN** the original entry update fails and reading the entry back also fails
+- **THEN** the command returns an error, keeps the created split entries, and prints a warning on stderr naming them so the user can check them in Toggl
+
+#### Scenario: Deleting a created split fails
+- **WHEN** the CLI cannot delete a split entry it created during rollback
+- **THEN** the CLI prints a warning on stderr naming that entry ID so the user can delete it in Toggl

@@ -35,10 +35,19 @@ The repair workflow SHALL consider entries repairable only when their descriptio
 ### Requirement: Repair bad summaries using stop's commit collection
 For each repairable entry, the CLI SHALL print the entry header `Entry <id> (<start> - <stop>, project <project id>)` (or `no project`), collect commits and obtain a description in the same way as `toggl stop`, and save it when one is available.
 
+#### Scenario: Entry already has a project
+- **WHEN** a repairable entry has a `project_id`
+- **THEN** the CLI keeps its project, start and stop unchanged and does not split it or create entries
+- **AND** the CLI obtains one description from the commits in every configured repository and saves it as that entry's description
+
 #### Scenario: Commits map to configured projects
-- **WHEN** the user's commits in the entry window come from repositories under `projects.<name>.repositories` with a project ID
+- **WHEN** a repairable entry has no `project_id` and the user's commits in the entry window come from repositories under `projects.<name>.repositories` with a project ID
 - **THEN** the CLI splits the entry by project the way `toggl stop` does and saves one generated description per split
 - **AND** the CLI prints `Repaired entry <id>. Split into:` followed by one line per written entry: `- entry <entry id> | <project name> (project <project id>) | <start> -> <stop> | <duration>`
+
+#### Scenario: Creating a split entry fails
+- **WHEN** creating one of the new split entries fails
+- **THEN** the command returns an error and the original entry keeps its description, project, start and stop, so a later run finds it again
 
 #### Scenario: Entry is repaired without a split
 - **WHEN** a repairable entry's description is saved without a project split
