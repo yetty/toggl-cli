@@ -1766,3 +1766,39 @@ func TestApplyProjectSplitsKeepsCreatedEntriesWhenUpdateCheckFails(t *testing.T)
 		t.Fatalf("stderr = %q, want a warning naming the kept entries", stderr)
 	}
 }
+
+func TestApplyProjectSplitsWarnsWhenRollbackDeleteFails(t *testing.T) {
+	oldCfg, oldTogglBase := cfg, togglBaseURL
+	defer func() { cfg, togglBaseURL = oldCfg, oldTogglBase }()
+	cfg = Config{}
+
+	start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/workspaces/123/time_entries":
+			posts++
+			if posts == 2 {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			json.NewEncoder(w).Encode(TogglTimeEntry{ID: 101})
+		case r.Method == "DELETE" && r.URL.Path == "/api/workspaces/123/time_entries/101":
+			http.Error(w, "nope", http.StatusInternalServerError)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	defer server.Close()
+	togglBaseURL = server.URL + "/api/"
+
+	entry := TogglTimeEntry{ID: 1, Workspace: 123, Start: start, Stop: start.Add(3 * time.Hour)}
+	stderr := captureStderr(t, func() {
+		if _, err := applyProjectSplits(entry, twoProjectSplits(start), ""); err == nil {
+			t.Error("applyProjectSplits returned nil error, want create failure")
+		}
+	})
+	if !strings.Contains(stderr, "could not delete split entry 101") {
+		t.Fatalf("stderr = %q, want a warning naming entry 101", stderr)
+	}
+}
