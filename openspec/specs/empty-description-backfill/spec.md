@@ -49,12 +49,24 @@ The backfill workflow SHALL consider an entry fillable only when it has a closed
 - **WHEN** a listed entry has no stop time or its stop time is not after its start time
 - **THEN** the workflow skips that entry without attempting to generate or save a description
 
-### Requirement: Propose descriptions using stop-style summary generation
-For each fillable entry, the backfill workflow SHALL collect configured legacy repository commits in that entry's time window and obtain a proposed description using the same summary/manual fallback behavior as the non-split `toggl stop` path, without reading or deleting the temporary worklog file.
+### Requirement: Name the entry before asking about it
+The backfill workflow SHALL print a header for each fillable entry before it generates a proposal or asks for manual input.
 
-#### Scenario: Proposal is generated from commits
-- **WHEN** a fillable entry has collected commits and Claude returns a non-empty summary
-- **THEN** the workflow presents that summary as the proposed description for the entry
+#### Scenario: Entry header is printed first
+- **WHEN** the workflow starts on a fillable entry
+- **THEN** it prints `Entry <id> (<start> - <stop>, project <project id>)`, or `no project` in place of the project when the entry has none, before any summary output or prompt for that entry
+
+### Requirement: Propose descriptions using stop's commit collection
+For each fillable entry, the backfill workflow SHALL collect commits and obtain a proposal in the same way as `toggl stop`, without reading or deleting the temporary worklog file.
+
+#### Scenario: Commits map to configured projects
+- **WHEN** the user's commits in the entry window come from repositories under `projects.<name>.repositories` with a project ID
+- **THEN** the workflow splits the entry by project the way `toggl stop` does, with one generated description per split
+- **THEN** the workflow prints each proposed split as `- <project name> (project <id>) | <start> -> <stop> | <description>`
+
+#### Scenario: No commit maps to a project
+- **WHEN** no collected commit maps to a configured project
+- **THEN** the workflow collects commits from all configured repositories and presents one proposed description as `Proposed description: <text>`
 
 #### Scenario: Manual proposal is provided
 - **WHEN** a fillable entry has no prompt text or Claude summarization fails and the user provides manual text
@@ -70,6 +82,7 @@ The backfill workflow SHALL ask for confirmation before saving each proposed des
 #### Scenario: User confirms proposed description
 - **WHEN** the workflow has a proposed description for an entry and the user confirms it
 - **THEN** the CLI updates that entry description through the Toggl API
+- **THEN** for a split proposal, the CLI updates the entry to the first split's project, times and description, and creates a new entry for each further split, as `toggl stop` does
 - **THEN** the workflow counts the entry as updated
 
 #### Scenario: User rejects proposed description
