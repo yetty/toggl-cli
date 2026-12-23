@@ -68,6 +68,7 @@ The CLI SHALL apply later splits by creating stopped Toggl entries first, and SH
 - **WHEN** creation of a later split entry fails
 - **THEN** the command returns an error and does not update the original entry
 - **THEN** the CLI deletes the split entries it already created in this run
+- **THEN** unless Toggl rejected the entry with a 4xx response, the CLI prints a stderr warning that names the entry (project, start, stop, description) and tells the user to check Toggl for an extra entry before rerunning, because Toggl may have stored it although the client saw an error
 - **THEN** the worklog remains available
 
 #### Scenario: Original split update fails
